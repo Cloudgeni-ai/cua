@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use atspi::proxy::accessible::AccessibleProxy;
+use atspi::proxy::application::ApplicationProxy;
 use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::{CoordType, Interface, State, StateSet};
 use atspi_connection::AccessibilityConnection;
@@ -1854,14 +1855,10 @@ async fn collect_visited_bounded_opts<'a>(
         // document's own URI names the rendered page, so read it there alone.
         let has_document = ifaces.contains(Interface::Document)
             && matches!(role_lower.as_str(), "document web" | "document frame");
-        let checked = if role_lower.contains("check") {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Checked))
-        } else {
-            None
-        };
+        let checked = state_r
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .and_then(|state| toggle_checked(&role_lower, state));
         let enabled = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -1879,7 +1876,7 @@ async fn collect_visited_bounded_opts<'a>(
             .and_then(|state| state.as_ref().ok())
             .is_some_and(|state| state.contains(State::Expanded));
         let under_menubar = menubar_children.remove(&(oref.name.clone(), oref.path.clone()));
-        let selected = if role_lower.contains("check") {
+        let selected = if is_toggle_role(&role_lower) {
             checked
         } else if role_lower.contains("radio")
             || role_lower.contains("list item")
@@ -2541,6 +2538,23 @@ fn listing_state(role_lower: &str, state: &StateSet) -> (bool, bool) {
 /// Description note for an indexed element that is not on screen.
 const OFFSCREEN_NOTE: &str =
     "off-screen: scroll it into view before a pixel action; element actions still reach it";
+
+/// Check boxes, check menu items, switches and toggle buttons.
+fn is_toggle_role(role_lower: &str) -> bool {
+    role_lower.contains("check") || role_lower == "switch" || role_lower == "toggle button"
+}
+
+/// Whether a checkbox, switch or toggle button is on, or `None` for any other
+/// role and for one that is half on (`Indeterminate`: a "select all" box with
+/// some rows selected), which is neither. A check box or check menu item
+/// reports `Checked`; a GTK4 switch reports `Checked` and a toggle button
+/// (GTK4, or a web `aria-pressed` button) reports `Pressed`, so all read either.
+fn toggle_checked(role_lower: &str, state: &StateSet) -> Option<bool> {
+    if !is_toggle_role(role_lower) || state.contains(State::Indeterminate) {
+        return None;
+    }
+    Some(state.contains(State::Checked) || state.contains(State::Pressed))
+}
 
 /// How many leading children of a menubar menu the closed-menu peek reads
 /// (gail puts a state-less tearoff item first).
@@ -4934,6 +4948,14 @@ pub fn element_bounds_ref(
                 Some(Err(e)) => return Err(anyhow!("getExtents failed: {e}")),
                 None => return Err(anyhow!("getExtents did not answer in time")),
             };
+            if !crate::wayland::is_wayland()
+                && coord == CoordType::Screen
+                && !screen_extents_trusted(extents, display)
+            {
+                return Err(anyhow!(
+                    "cached element reports untrusted screen extents; re-walk"
+                ));
+            }
             project_screen_extents(extents, offset.unwrap_or((0, 0)), None)
                 .ok_or_else(|| anyhow!("cached element reports no on-screen extents"))
         },
@@ -7158,6 +7180,16 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
             } = collect_visited_bounded(conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+            if !crate::wayland::is_wayland() {
+                let bounds = element_bounds_for_visited(&visited, pid, xid, scoped_frame)
+                    .await
+                    .0
+                    .into_iter()
+                    .find(|(index, ..)| *index == idx)
+                    .map(|(_, x, y, w, h)| (x, y, w, h));
+                return walk_bounds_usable(bounds, display)
+                    .ok_or_else(|| anyhow!("element {idx} reports no usable on-screen extents"));
+            }
             let web_document_origin = web_document_origin_for_visited(&visited, pid, xid, None)
                 .await
                 .unwrap_or((0, 0));
@@ -7449,7 +7481,8 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// toolkits (Qt, etc.) have no such property *and* report correct Screen
 /// extents, so we return `None` for them — callers keep the unchanged Screen
 /// path and the WINDOW reconstruction can never regress a toolkit that was
-/// already correct. Also returns `None` on native Wayland (clients may not
+/// already correct. The caller separately recognizes GTK4 without CSD through
+/// its AT-SPI toolkit identity. Also returns `None` on native Wayland (clients may not
 /// query screen origins, by design) or when no X11 window resolves.
 fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
     if crate::wayland::is_wayland() {
@@ -7502,8 +7535,8 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
     } else {
         crate::x11::list_windows(Some(pid)).first().map(|w| w.xid)?
     };
-    // `?` here is the GTK gate: no _GTK_FRAME_EXTENTS → non-GTK toolkit → keep
-    // the legacy Screen path (which those toolkits report correctly).
+    // No CSD property: let the caller identify GTK4 before reconstructing
+    // coordinates; other toolkits keep their Screen path.
     let (fl, ft) = gtk_frame_extents(win_xid)?;
     let (ox, oy) = x11_window_origin(win_xid)?;
     Some((ox + fl, oy + ft))
@@ -7705,7 +7738,12 @@ async fn web_document_origin_for_visited(
     combined
 }
 
+fn is_renderer_local_origin((x, y): (i32, i32)) -> bool {
+    (-2..=2).contains(&x) && (-2..=2).contains(&y)
+}
+
 fn screen_extent_rebase(
+    toolkit_name: Option<&str>,
     x11_window: (i32, i32, i32, i32),
     accessible_frame_extents: (i32, i32, i32, i32),
     top_level: Option<(i32, i32, i32, i32)>,
@@ -7726,11 +7764,48 @@ fn screen_extent_rebase(
     {
         return None;
     }
-    if frame_x.abs() <= 2 && frame_y.abs() <= 2 {
+    // GTK can legitimately put a decorated frame at the screen origin. Its
+    // Screen coordinates are already absolute, so geometry alone cannot
+    // always distinguish it from Chromium's renderer-local provider.
+    if toolkit_name.is_some_and(|name| name.trim().eq_ignore_ascii_case("chromium"))
+        && is_renderer_local_origin((frame_x, frame_y))
+    {
         Some((x11_window.0 - frame_x, x11_window.1 - frame_y))
     } else {
         None
     }
+}
+
+struct ApplicationToolkit {
+    name: String,
+    version: Option<String>,
+}
+
+async fn application_toolkit(acc: &AccessibleProxy<'_>) -> Option<ApplicationToolkit> {
+    let reference = call(acc.get_application()).await?.ok()?;
+    let builder = ApplicationProxy::builder(acc.inner().connection())
+        .cache_properties(atspi::zbus::proxy::CacheProperties::No)
+        .destination(reference.name_as_str()?.to_owned())
+        .ok()?
+        .path(reference.path_as_str().to_owned())
+        .ok()?;
+    let application = call(builder.build()).await?.ok()?;
+    let name = call(application.toolkit_name()).await?.ok()?;
+    // Only GTK4 needs a version-specific Window-coordinate reconstruction.
+    let version = if name.trim().eq_ignore_ascii_case("gtk") {
+        call(application.version()).await?.ok()
+    } else {
+        None
+    };
+    Some(ApplicationToolkit { name, version })
+}
+
+fn gtk4_needs_window_extents(toolkit_name: Option<&str>, version: Option<&str>) -> bool {
+    toolkit_name.is_some_and(|name| name.trim().eq_ignore_ascii_case("gtk"))
+        && version
+            .and_then(|value| value.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            == Some(4)
 }
 
 fn rebase_renderer_window_offset(
@@ -7780,6 +7855,21 @@ fn scoped_component_nodes<'a, T>(
         let (frame, has_component) = component(node);
         has_component && scoped_frame.is_none_or(|scope| scope == frame)
     })
+}
+
+fn coordinate_toplevel_matches(
+    scope: Option<usize>,
+    frame_ordinal: usize,
+    depth: usize,
+    role: &str,
+) -> bool {
+    match scope {
+        Some(scope) => depth == 0 && frame_ordinal == scope,
+        None => matches!(
+            role.to_ascii_lowercase().as_str(),
+            "frame" | "window" | "dialog" | "alert" | "file chooser"
+        ),
+    }
 }
 
 const WINDOW_SCOPE_UNPROVEN: &str = "the accessibility frame of this GNOME window is unproven \
@@ -8080,20 +8170,18 @@ async fn element_bounds_for_visited(
     // distinct per-widget WINDOW coords instead. On Wayland / when no X11
     // window resolves, `offset` is None and we keep the legacy Screen path
     // so non-X11 behaviour is unchanged.
+    // Walk depth zero is an application toplevel; toolkit role names are not
+    // required to identify the already-scoped window.
     let window_title = visited.iter().find_map(|node| {
-        (scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
-            && matches!(
-                node.role.to_ascii_lowercase().as_str(),
-                "frame" | "window" | "dialog" | "alert" | "file chooser"
-            ))
-        .then_some(node.name.as_str())
+        (coordinate_toplevel_matches(scoped_frame, node.frame_ordinal, node.depth, &node.role))
+            .then_some(node.name.as_str())
     });
     // Wayland's `window_to_screen_offset` path never touches X11 (it reads
     // compositor IPC / AT-SPI state instead), so only the X11 branch risks an
     // un-timed blocking round-trip; still route both through `bounded_blocking`
     // so this single call site can't stall the walk past its budget (#42).
     let window_title_owned = window_title.map(str::to_owned);
-    let offset =
+    let mut offset =
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
@@ -8113,11 +8201,6 @@ async fn element_bounds_for_visited(
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
         return (Vec::new(), true);
     }
-    let coord = if offset.is_some() {
-        CoordType::Window
-    } else {
-        CoordType::Screen
-    };
     let display = if crate::wayland::is_wayland() {
         None
     } else {
@@ -8125,11 +8208,10 @@ async fn element_bounds_for_visited(
     };
     // Chromium on X11 labels its component extents as Screen while
     // returning coordinates relative to the renderer frame. Rebase
-    // those values by comparing the top-level accessible frame with
-    // the actual X11 window origin. Correct screen-coordinate providers
-    // produce a zero delta; Chromium's local (0,0) frame produces the
-    // required window-origin delta. GTK's explicit Window-coordinate
-    // path above remains authoritative when available.
+    // those values only for the Chromium toolkit: a native decorated window
+    // at the screen origin has the same apparent geometry but already-correct
+    // Screen coordinates. GTK's explicit Window-coordinate path above remains
+    // authoritative when available.
     let screen_rebase = if offset.is_none() && !crate::wayland::is_wayland() && xid != 0 {
         let x11_window = bounded_blocking(move || x11_window_geometry(xid))
             .await
@@ -8138,12 +8220,8 @@ async fn element_bounds_for_visited(
             .await
             .flatten();
         let frame = visited.iter().find(|node| {
-            scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
+            coordinate_toplevel_matches(scoped_frame, node.frame_ordinal, node.depth, &node.role)
                 && node.has_component
-                && matches!(
-                    node.role.to_ascii_lowercase().as_str(),
-                    "frame" | "window" | "dialog" | "alert" | "file chooser"
-                )
         });
         if let (Some(window), Some(frame)) = (x11_window, frame) {
             let accessible_frame = match call(frame.acc.proxies()).await {
@@ -8158,12 +8236,37 @@ async fn element_bounds_for_visited(
                 },
                 _ => None,
             };
-            accessible_frame.and_then(|frame| screen_extent_rebase(window, frame, top_level))
+            if let Some(frame_extents) =
+                accessible_frame.filter(|extents| is_renderer_local_origin((extents.0, extents.1)))
+            {
+                let toolkit = application_toolkit(&frame.acc).await;
+                let name = toolkit.as_ref().map(|toolkit| toolkit.name.as_str());
+                let version = toolkit
+                    .as_ref()
+                    .and_then(|toolkit| toolkit.version.as_deref());
+
+                if gtk4_needs_window_extents(name, version) {
+                    // GTK4 without client-side decorations has no
+                    // _GTK_FRAME_EXTENTS, but still collapses Screen extents.
+                    // Reconstruct each widget from its distinct Window bounds.
+                    offset = Some((window.0, window.1));
+                    None
+                } else {
+                    screen_extent_rebase(name, window, frame_extents, top_level)
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
     } else {
         None
+    };
+    let coord = if offset.is_some() {
+        CoordType::Window
+    } else {
+        CoordType::Screen
     };
     // Renderer bridges can expose Window coordinates relative to an internal
     // frame whose origin is not (0,0) (Chromium commonly reports a negative
@@ -8172,12 +8275,8 @@ async fn element_bounds_for_visited(
     // no-op there.
     let window_frame_extents = if offset.is_some() {
         let frame = visited.iter().find(|node| {
-            scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
+            coordinate_toplevel_matches(scoped_frame, node.frame_ordinal, node.depth, &node.role)
                 && node.has_component
-                && matches!(
-                    node.role.to_ascii_lowercase().as_str(),
-                    "frame" | "window" | "dialog" | "alert" | "file chooser"
-                )
         });
         if let Some(frame) = frame {
             match call(frame.acc.proxies()).await {
@@ -8614,7 +8713,7 @@ mod coord_tests {
         is_passive_role, is_showing_state, is_web_process_bus, listing_state,
         prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
         scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
-        wayland_window_origin, ApplicationSelection,
+        toggle_checked, wayland_window_origin, ApplicationSelection,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -8863,6 +8962,45 @@ mod coord_tests {
     }
 
     #[test]
+    fn checkboxes_switches_and_toggle_buttons_report_whether_they_are_on() {
+        let on_states = [
+            ("check box", State::Checked),
+            ("check menu item", State::Checked),
+            ("switch", State::Checked),
+            ("toggle button", State::Pressed),
+            ("toggle button", State::Checked),
+        ];
+        for (role, on) in on_states {
+            assert_eq!(
+                toggle_checked(role, &StateSet::new(State::Enabled | on)),
+                Some(true),
+                "{role} with {on:?}"
+            );
+        }
+        for role in ["check box", "switch", "toggle button"] {
+            assert_eq!(
+                toggle_checked(role, &StateSet::new(State::Enabled)),
+                Some(false),
+                "{role} without a checked or pressed state is off"
+            );
+        }
+        for role in ["push button", "radio button", "menu item"] {
+            assert_eq!(
+                toggle_checked(role, &StateSet::new(State::Enabled | State::Checked)),
+                None,
+                "{role} is no checkbox or switch"
+            );
+        }
+        for role in ["check box", "check menu item"] {
+            assert_eq!(
+                toggle_checked(role, &StateSet::new(State::Enabled | State::Indeterminate)),
+                None,
+                "a half-checked {role} is neither on nor off"
+            );
+        }
+    }
+
+    #[test]
     fn gtk_state_sets_establish_operability_from_enabled_or_sensitive() {
         assert!(is_enabled_state(&StateSet::new(State::Enabled)));
         assert!(is_enabled_state(&StateSet::new(State::Sensitive)));
@@ -8927,80 +9065,160 @@ mod coord_tests {
 
     #[test]
     fn screen_extents_are_rebased_from_accessible_frame_to_x11_origin() {
+        let chromium = Some("Chromium");
         let frame = Some((600, 50, 800, 600));
         assert_eq!(
-            screen_extent_rebase((604, 80, 792, 566), (0, 0, 792, 566), frame),
+            screen_extent_rebase(chromium, (604, 80, 792, 566), (0, 0, 792, 566), frame),
             Some((604, 80))
         );
         assert_eq!(
-            screen_extent_rebase((604, 100, 792, 566), (604, 80, 792, 566), frame),
+            screen_extent_rebase(chromium, (604, 100, 792, 566), (604, 80, 792, 566), frame),
             None
         );
         assert_eq!(
-            screen_extent_rebase((604, 80, 792, 566), (604, 80, 792, 566), frame),
+            screen_extent_rebase(chromium, (604, 80, 792, 566), (604, 80, 792, 566), frame),
             None
         );
     }
 
     #[test]
     fn sentinel_frame_extents_are_not_a_renderer_origin() {
+        let chromium = Some("Chromium");
         assert_eq!(
-            screen_extent_rebase((155, 149, 800, 600), (-1, -1, -1, -1), None),
+            screen_extent_rebase(chromium, (155, 149, 800, 600), (-1, -1, -1, -1), None),
             None
         );
         assert_eq!(
-            screen_extent_rebase((155, 149, 800, 600), (0, 0, 0, 0), None),
+            screen_extent_rebase(chromium, (155, 149, 800, 600), (0, 0, 0, 0), None),
             None
         );
     }
 
     #[test]
     fn a_renderer_local_frame_at_the_corner_keeps_its_rebase() {
+        let chromium = Some("Chromium");
         let window = (5, 29, 640, 480);
         assert_eq!(
-            screen_extent_rebase(window, (0, 0, 640, 480), Some((0, 0, 650, 514))),
+            screen_extent_rebase(chromium, window, (0, 0, 640, 480), Some((0, 0, 650, 514))),
             Some((5, 29))
         );
         assert_eq!(
-            screen_extent_rebase((5, 56, 640, 480), (0, 0, 640, 480), Some((0, 27, 650, 514))),
+            screen_extent_rebase(
+                chromium,
+                (5, 56, 640, 480),
+                (0, 0, 640, 480),
+                Some((0, 27, 650, 514))
+            ),
             Some((5, 56))
         );
         assert_eq!(
-            screen_extent_rebase(window, (0, 0, 640, 480), None),
+            screen_extent_rebase(chromium, window, (0, 0, 640, 480), None),
             Some((5, 29))
         );
     }
 
     #[test]
     fn a_gtk_frame_matching_its_window_manager_frame_at_the_corner_is_not_rebased() {
+        let chromium = Some("Chromium");
         assert_eq!(
-            screen_extent_rebase((5, 29, 640, 480), (0, 0, 650, 514), Some((0, 0, 650, 514))),
+            screen_extent_rebase(
+                chromium,
+                (5, 29, 640, 480),
+                (0, 0, 650, 514),
+                Some((0, 0, 650, 514))
+            ),
             None
         );
     }
 
     #[test]
+    fn native_and_unknown_toolkits_keep_screen_coordinates_at_the_origin() {
+        for toolkit in [Some("GTK"), Some("GAIL"), Some("Qt"), Some("VCL"), None] {
+            assert_eq!(
+                screen_extent_rebase(toolkit, (5, 29, 640, 480), (0, 0, 640, 480), None),
+                None
+            );
+            assert_eq!(
+                screen_extent_rebase(toolkit, (604, 100, 792, 566), (604, 80, 792, 566), None),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn coordinate_toplevel_selection_uses_scoped_root_identity() {
+        assert!(super::coordinate_toplevel_matches(
+            Some(1),
+            1,
+            0,
+            "application"
+        ));
+        assert!(!super::coordinate_toplevel_matches(Some(1), 1, 2, "frame"));
+        assert!(!super::coordinate_toplevel_matches(Some(1), 0, 0, "frame"));
+        let siblings_and_nested = [(0, 0), (1, 2), (2, 0)];
+        assert!(siblings_and_nested.iter().all(|(ordinal, depth)| {
+            !super::coordinate_toplevel_matches(Some(1), *ordinal, *depth, "frame")
+        }));
+        assert!(super::coordinate_toplevel_matches(None, 0, 0, "frame"));
+        assert!(!super::coordinate_toplevel_matches(
+            None,
+            0,
+            0,
+            "application"
+        ));
+    }
+
+    #[test]
+    fn only_verified_gtk4_reconstructs_missing_csd_window_extents() {
+        assert!(super::gtk4_needs_window_extents(
+            Some("GTK"),
+            Some("4.14.5")
+        ));
+        assert!(!super::gtk4_needs_window_extents(
+            Some("GTK"),
+            Some("3.24.41")
+        ));
+        assert!(!super::gtk4_needs_window_extents(
+            Some("Qt"),
+            Some("4.14.5")
+        ));
+        for version in [None, Some(""), Some("unknown"), Some("4x.0")] {
+            assert!(!super::gtk4_needs_window_extents(Some("GTK"), version));
+        }
+    }
+
+    #[test]
     fn a_frame_of_another_window_is_not_rebased_onto_a_popup() {
+        let chromium = Some("Chromium");
         let popup = (171, 205, 155, 33);
         assert_eq!(
-            screen_extent_rebase(popup, (0, 0, 1280, 27), Some(popup)),
+            screen_extent_rebase(chromium, popup, (0, 0, 1280, 27), Some(popup)),
             None
         );
         let popup = (1086, 513, 173, 287);
         assert_eq!(
-            screen_extent_rebase(popup, (0, 0, 1280, 800), Some(popup)),
+            screen_extent_rebase(chromium, popup, (0, 0, 1280, 800), Some(popup)),
             None
         );
     }
 
     #[test]
     fn a_chromium_frame_in_dips_under_device_scale_2_is_not_rebased() {
+        let chromium = Some("Chromium");
         let window = (604, 80, 1584, 1132);
         assert_eq!(
-            screen_extent_rebase(window, (0, 0, 792, 566), Some((600, 50, 1600, 1200))),
+            screen_extent_rebase(
+                chromium,
+                window,
+                (0, 0, 792, 566),
+                Some((600, 50, 1600, 1200))
+            ),
             None
         );
-        assert_eq!(screen_extent_rebase(window, (0, 0, 792, 566), None), None);
+        assert_eq!(
+            screen_extent_rebase(chromium, window, (0, 0, 792, 566), None),
+            None
+        );
     }
 
     #[test]

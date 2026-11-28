@@ -57,6 +57,9 @@ pub const kAXValueCGPointType: AXValueType = 1;
 pub const kAXValueCGSizeType: AXValueType = 2;
 pub const kAXValueCGRectType: AXValueType = 3;
 pub const kAXValueCFRangeType: AXValueType = 4;
+/// An `AXUIElementCopyMultipleAttributeValues` entry for an attribute the
+/// element could not answer.
+pub const kAXValueAXErrorType: AXValueType = 5;
 pub const kAXValueIllegalType: AXValueType = 1_000;
 
 // ── Link to AXUIElement functions ────────────────────────────────────────────
@@ -145,6 +148,7 @@ pub unsafe fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<AXU
 extern "C" {
     pub fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
     pub fn AXValueGetType(value: AXValueRef) -> AXValueType;
+    pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetValue(
         value: AXValueRef,
         the_type: AXValueType,
@@ -558,15 +562,68 @@ pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
 /// already focused exact window must not be re-activated, because doing so can
 /// make a focus-proxy renderer drop its current key target.
 pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindowId> {
+    focused_window_id_of_pid_within(pid, &|_| true)
+}
+
+/// How long one reading of an app's keyboard focus (its focused window, the
+/// window of its focused element and the sheet that window may be) may take
+/// in all. An app that answers takes milliseconds; one that has stopped
+/// answering would otherwise hold each of these requests for the full
+/// messaging timeout.
+pub(crate) const FOCUS_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Shortest messaging timeout given to a request made close to a
+/// [`RequestDeadline`]: zero would mean the ordinary timeout.
+const MIN_DEADLINE_TIMEOUT_SECONDS: f32 = 0.05;
+
+/// A deadline shared by a few accessibility requests.
+pub(crate) struct RequestDeadline(std::time::Instant);
+
+impl RequestDeadline {
+    pub(crate) fn after(budget: std::time::Duration) -> Self {
+        Self(std::time::Instant::now() + budget)
+    }
+
+    /// Before the deadline, bound `element`'s next request by what is left
+    /// and return `true`; after it, leave `element` unasked and return `false`.
+    ///
+    /// # Safety
+    ///
+    /// `element` must be a valid `AXUIElementRef` while the deadline has not
+    /// passed.
+    pub(crate) unsafe fn admit(&self, element: AXUIElementRef) -> bool {
+        let left = self.0.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(
+            element,
+            left.as_secs_f32().max(MIN_DEADLINE_TIMEOUT_SECONDS),
+        );
+        true
+    }
+}
+
+/// [`focused_window_id_of_pid`] with `admit` asked before each element's
+/// requests (see [`RequestDeadline::admit`]); an element not admitted is not
+/// asked, and the answer is `None`.
+pub(crate) fn focused_window_id_of_pid_within(
+    pid: i32,
+    admit: &dyn Fn(AXUIElementRef) -> bool,
+) -> Option<super::exact_target::AxWindowId> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
             return None;
         }
-        let window = copy_element_attr(app, "AXFocusedWindow");
+        let window = admit(app)
+            .then(|| copy_element_attr(app, "AXFocusedWindow"))
+            .flatten();
         CFRelease(app as CFTypeRef);
         let window = window?;
-        let window_id = super::exact_target::owning_window_id(window);
+        let window_id = admit(window)
+            .then(|| super::exact_target::owning_window_id_within(window, admit))
+            .flatten();
         CFRelease(window as CFTypeRef);
         window_id
     }
@@ -660,20 +717,61 @@ fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
 /// element: a LibreOffice that has never been active names a focused window
 /// but has no focused element, and drops every key posted to it.
 pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
+    focused_element_windows_of_pid_within(pid, &|_| true).window
+}
+
+/// The windows `pid`'s focused UI element is in, as Accessibility names them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FocusedElementWindows {
+    /// Its `AXWindow`. For a control of a sheet, and for a sheet that holds
+    /// the focus itself (one with only buttons), AppKit names the window the
+    /// sheet is attached to.
+    pub window: Option<u32>,
+    /// Its `AXTopLevelUIElement`, or the element itself when it is a window
+    /// or sheet: the sheet a sheet's control is in.
+    pub top_level: Option<u32>,
+}
+
+/// [`FocusedElementWindows`] of `pid`, with `admit` asked before each
+/// element's requests, as in [`focused_window_id_of_pid_within`].
+pub(crate) fn focused_element_windows_of_pid_within(
+    pid: i32,
+    admit: &dyn Fn(AXUIElementRef) -> bool,
+) -> FocusedElementWindows {
+    // The window id of `attribute` of `element`, read under `admit`.
+    let window_of = |element: AXUIElementRef, attribute: &str| unsafe {
+        let window = admit(element)
+            .then(|| copy_element_attr(element, attribute))
+            .flatten()?;
+        let window_id = admit(window).then(|| ax_get_window_id(window)).flatten();
+        CFRelease(window as CFTypeRef);
+        window_id
+    };
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return None;
+            return FocusedElementWindows::default();
         }
-        let element = copy_element_attr(app, "AXFocusedUIElement");
+        let element = admit(app)
+            .then(|| copy_element_attr(app, "AXFocusedUIElement"))
+            .flatten();
         CFRelease(app as CFTypeRef);
-        let element = element?;
-        let window = copy_element_attr(element, "AXWindow");
+        let Some(element) = element else {
+            return FocusedElementWindows::default();
+        };
+        let window = window_of(element, "AXWindow");
+        let is_window = admit(element)
+            && matches!(
+                copy_string_attr(element, "AXRole").as_deref(),
+                Some("AXWindow" | "AXSheet")
+            );
+        let top_level = if is_window {
+            admit(element).then(|| ax_get_window_id(element)).flatten()
+        } else {
+            window_of(element, "AXTopLevelUIElement")
+        };
         CFRelease(element as CFTypeRef);
-        let window = window?;
-        let window_id = ax_get_window_id(window);
-        CFRelease(window as CFTypeRef);
-        window_id
+        FocusedElementWindows { window, top_level }
     }
 }
 
@@ -1247,6 +1345,9 @@ pub unsafe fn copy_ax_windows_including(
     copy_ax_windows_including_or_error(app, pid, window_id).0
 }
 
+/// [`copy_ax_windows_including`], with the error `AXWindows` was answered
+/// with, if any.
+///
 /// # Safety
 ///
 /// `app` must be the valid application element of `pid`, and the caller must
@@ -1256,19 +1357,58 @@ pub unsafe fn copy_ax_windows_including_or_error(
     pid: i32,
     window_id: u32,
 ) -> (Vec<AXUIElementRef>, Option<AXError>) {
+    copy_ax_windows_including_bounded(app, pid, window_id, |_| true)
+}
+
+/// [`copy_ax_windows_including_or_error`], calling `ask` on each window element before
+/// its window id is read, so a caller with a deadline can bound that request
+/// (it is answered by the application) like its others, or, once `ask`
+/// returns false, stop asking. Windows left unasked are returned all the
+/// same, and the requested window is not looked for elsewhere: the caller
+/// treats what it could not ask about as unread.
+///
+/// # Safety
+///
+/// As [`copy_ax_windows_including`].
+pub unsafe fn copy_ax_windows_including_bounded(
+    app: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+    ask: impl Fn(AXUIElementRef) -> bool,
+) -> (Vec<AXUIElementRef>, Option<AXError>) {
     let (mut windows, error) = match copy_ax_windows_or_error(app) {
         Ok(windows) => (windows, None),
         Err(error) => (Vec::new(), Some(error)),
     };
-    let listed = windows
-        .iter()
-        .any(|&window| ax_get_window_id(window) == Some(window_id));
-    if should_probe_off_space_window(listed, || {
-        crate::windows::window_space_view_by_id(window_id)
+    let listed = listed_window(&windows, window_id, ask, |window| ax_get_window_id(window));
+    if listed.is_some_and(|listed| {
+        should_probe_off_space_window(listed, || {
+            crate::windows::window_space_view_by_id(window_id)
+        })
     }) {
         windows.extend(copy_ax_window_by_remote_token(pid, window_id));
     }
     (windows, error)
+}
+
+/// Whether `windows` lists the window `window_id`, reading each one's id with
+/// `id_of` once `may_ask` allows it. `None` when `may_ask` stopped the search
+/// before it could tell; no id is read after that.
+fn listed_window<E: Copy>(
+    windows: &[E],
+    window_id: u32,
+    may_ask: impl Fn(E) -> bool,
+    id_of: impl Fn(E) -> Option<u32>,
+) -> Option<bool> {
+    for &window in windows {
+        if !may_ask(window) {
+            return None;
+        }
+        if id_of(window) == Some(window_id) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -1363,6 +1503,42 @@ mod tests {
             run(kAXErrorFailure, true),
             (AccessibilityOptIn::NotAccepted, manual_only)
         );
+    }
+
+    #[test]
+    fn a_request_deadline_admits_until_it_passes() {
+        // SAFETY: the application element is created and released here; the
+        // null element is never touched once the deadline has passed.
+        unsafe {
+            let app = AXUIElementCreateApplication(std::process::id() as i32);
+            assert!(RequestDeadline::after(std::time::Duration::from_secs(5)).admit(app));
+            CFRelease(app as CFTypeRef);
+            assert!(!RequestDeadline::after(std::time::Duration::ZERO).admit(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn no_window_id_is_asked_for_once_asking_stops() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let id_of = |window: u32| {
+            asked.borrow_mut().push(window);
+            Some(window * 10)
+        };
+        // Found before the stop.
+        assert_eq!(listed_window(&[1, 2, 3], 20, |_| true, id_of), Some(true));
+        assert_eq!(*asked.borrow(), vec![1, 2]);
+        asked.borrow_mut().clear();
+        // Not listed, every id read.
+        assert_eq!(listed_window(&[1, 2, 3], 40, |_| true, id_of), Some(false));
+        assert_eq!(*asked.borrow(), vec![1, 2, 3]);
+        asked.borrow_mut().clear();
+        // Asking stops at the second window: nothing more is read, and the
+        // answer is unknown rather than "not listed".
+        assert_eq!(
+            listed_window(&[1, 2, 3], 30, |window| window < 2, id_of),
+            None
+        );
+        assert_eq!(*asked.borrow(), vec![1]);
     }
 
     #[test]

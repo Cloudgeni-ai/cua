@@ -254,7 +254,7 @@ fn record_frame(signal: &DamageSignal, sample: &CMSampleBuffer) {
 /// life of the process, and its actions keep the fixed wait.
 fn stop_idle_watchers() {
     loop {
-        std::thread::sleep(IDLE_CHECK);
+        crate::timing::sleep(IDLE_CHECK);
         let now = Instant::now();
         let idle: Vec<(u32, Watcher)> = {
             let mut watchers = watchers();

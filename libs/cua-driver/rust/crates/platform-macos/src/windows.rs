@@ -180,6 +180,36 @@ fn visible_layer0(spaces: bool) -> WindowEnumeration {
     )
 }
 
+/// Every app's windows a person works in: normal windows plus floating
+/// panels and modal panels (dialogs such as a first-run or sign-in window,
+/// which apps raise to the modal-panel level). Menus, tooltips, the Dock and
+/// status items sit on other levels and stay out.
+pub(crate) fn app_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
+    let on_screen = if on_screen_only {
+        kCGWindowListOptionOnScreenOnly
+    } else {
+        0
+    };
+    enumerate_windows(
+        on_screen | kCGWindowListExcludeDesktopElements,
+        LayerFilter::AppLevels,
+        None,
+        true,
+    )
+}
+
+/// On-screen windows on the app levels of [`app_windows_with_space_snapshot`],
+/// without the Space snapshot. Cheap enough to poll.
+pub(crate) fn visible_app_windows() -> Vec<WindowInfo> {
+    enumerate_windows(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        LayerFilter::AppLevels,
+        None,
+        false,
+    )
+    .windows
+}
+
 pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
@@ -339,8 +369,29 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
 enum LayerFilter {
     /// Normal application windows only — what `list_windows` reports.
     ZeroOnly,
+    /// The levels an app's own working windows use: normal (0), floating
+    /// panels (3) and modal panels (8).
+    AppLevels,
     /// Every layer, accessory windows included.
     AnyLayer,
+}
+
+/// `NSFloatingWindowLevel` and `NSModalPanelWindowLevel`.
+const APP_PANEL_LAYERS: [i32; 2] = [3, 8];
+
+fn layer_admitted(layers: LayerFilter, layer: i32) -> bool {
+    match layers {
+        LayerFilter::ZeroOnly => layer == 0,
+        LayerFilter::AppLevels => layer == 0 || APP_PANEL_LAYERS.contains(&layer),
+        LayerFilter::AnyLayer => true,
+    }
+}
+
+/// A panel-level window with no area is a placeholder an app keeps around
+/// (System Settings' Accessibility agent holds a 0x0 floating window), not
+/// something a person can see or act on.
+fn panel_without_area(layers: LayerFilter, layer: i32, bounds: &WindowBounds) -> bool {
+    layers == LayerFilter::AppLevels && layer != 0 && (bounds.width < 1.0 || bounds.height < 1.0)
 }
 
 /// One window as WindowServer describes it, before Space membership and
@@ -516,11 +567,14 @@ fn enumerate_windows(
             ..
         } = description;
 
-        // Only include layer-0 windows, unless the caller asked for every layer.
-        if layer != 0 && layers == LayerFilter::ZeroOnly {
+        if !layer_admitted(layers, layer) {
             continue;
         }
         if pid_filter.is_some_and(|wanted| wanted != pid) {
+            continue;
+        }
+
+        if panel_without_area(layers, layer, &bounds) {
             continue;
         }
 
@@ -873,7 +927,7 @@ fn poll_until_no_menu(
         if std::time::Instant::now() >= deadline {
             return Some(false);
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        crate::timing::sleep(std::time::Duration::from_millis(40));
     }
 }
 
@@ -1230,6 +1284,45 @@ mod tests {
         let mut windows = [7, 3, 5].map(|id| window(id, 800, "TextEdit"));
         apply_live_z_order(&mut windows, &[7, 3, 5]);
         assert_eq!(windows.map(|w| w.z_index), [Some(2), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn app_levels_admit_normal_floating_and_modal_panel_windows_only() {
+        for layer in [0, 3, 8] {
+            assert!(
+                layer_admitted(LayerFilter::AppLevels, layer),
+                "layer {layer}"
+            );
+        }
+        // Menus (101), the Dock (20), status items (25) and tooltips stay out.
+        for layer in [20, 24, 25, 101, 1000] {
+            assert!(
+                !layer_admitted(LayerFilter::AppLevels, layer),
+                "layer {layer}"
+            );
+        }
+        assert!(!layer_admitted(LayerFilter::ZeroOnly, 8));
+    }
+
+    #[test]
+    fn panel_windows_without_area_are_skipped() {
+        let empty = WindowBounds {
+            x: 0.,
+            y: 630.,
+            width: 0.,
+            height: 0.,
+        };
+        let dialog = WindowBounds {
+            x: 428.,
+            y: 96.,
+            width: 1064.,
+            height: 885.,
+        };
+        assert!(panel_without_area(LayerFilter::AppLevels, 3, &empty));
+        assert!(!panel_without_area(LayerFilter::AppLevels, 8, &dialog));
+        // Normal windows keep the existing behaviour, area or not.
+        assert!(!panel_without_area(LayerFilter::AppLevels, 0, &empty));
+        assert!(!panel_without_area(LayerFilter::AnyLayer, 3, &empty));
     }
 
     #[test]

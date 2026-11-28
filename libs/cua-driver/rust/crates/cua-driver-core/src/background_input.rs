@@ -50,8 +50,35 @@ pub enum ElementAncestry {
     /// window upward (a Mac Catalyst pop-up's menu). A semantic AX action
     /// reaches it; pointer and key input routed to the window do not.
     ProvenSemanticOnly,
-    /// The live element ascends to a different window of the same process.
-    OutsideTargetWindow,
+    /// The live element is in another window of the process that the
+    /// requested window adopts into its own accessibility tree: an attached
+    /// bubble or popover (Chrome's Save password? bubble). Semantic AX actions
+    /// reach it; pointer and key input stamped for the requested window would
+    /// land on that window under the bubble, so they are refused.
+    AdoptedWindow {
+        /// The CGWindowID of the attached window the element is in.
+        owner_window_id: u32,
+    },
+    /// The live element ascends to a different window of the same process,
+    /// one the requested window does not adopt.
+    OutsideTargetWindow {
+        /// The CGWindowID the element does belong to.
+        owner_window_id: u32,
+    },
+    /// The live element is in the application's menu bar (a menu bar item,
+    /// or an item of one of its menus), which hangs off the application, not
+    /// off any window. An accessibility action reaches it whatever became of
+    /// the requested window, so that window's state does not gate the action;
+    /// pointer and key input are held to the requested window like a
+    /// [`ElementAncestry::ProvenDescendant`].
+    AppMenuBar,
+    /// The live element is in a menu the process has open outside every
+    /// window: the list of a pop-up button (a web `<select>` in WebKit) or a
+    /// context menu, which hang off the application, not off a window. It is
+    /// the requested window's to act on through accessibility; pointer and key
+    /// input stamped for the requested window would not reach the menu, so
+    /// they are refused.
+    OpenAppMenu,
     /// Ancestry could not be resolved (dead element, SPI failure). An address
     /// the shell cannot re-prove is not an exact target.
     Unproven,
@@ -134,6 +161,9 @@ pub mod refusal_codes {
     pub const MINIMIZED_OR_HIDDEN: &str = "minimized_or_hidden_window";
     pub const SAME_PID_KEYBOARD_AMBIGUITY: &str = "same_pid_keyboard_ambiguity";
     pub const ELEMENT_OUTSIDE_TARGET_WINDOW: &str = "element_outside_target_window";
+    pub const ELEMENT_IN_ATTACHED_WINDOW: &str = "element_in_attached_window";
+    /// The element is an item of a menu the app has open over the window.
+    pub const ELEMENT_IN_OPEN_MENU: &str = "element_in_open_menu";
     pub const SCREEN_LOCKED: &str = "screen_locked";
 }
 
@@ -223,7 +253,13 @@ pub fn decide_background_input(
     facts: &BackgroundTargetFacts,
     action: BackgroundAction,
 ) -> BackgroundInputDecision {
+    // An item of the app's menu bar is the app's, not the window's: a press
+    // on it after an earlier action closed or hid the window still reaches
+    // it, as it would through any other window of the app.
+    let app_menu_action =
+        facts.element == ElementAncestry::AppMenuBar && action == BackgroundAction::AxSemantic;
     match &facts.window_server {
+        WindowServerOwnership::NotFound if app_menu_action => {}
         WindowServerOwnership::NotFound => {
             return refuse(
                 refusal_codes::WINDOW_NOT_FOUND,
@@ -264,7 +300,9 @@ pub fn decide_background_input(
     }
 
     match facts.element {
-        ElementAncestry::NotAddressed | ElementAncestry::ProvenDescendant => {}
+        ElementAncestry::NotAddressed
+        | ElementAncestry::ProvenDescendant
+        | ElementAncestry::AppMenuBar => {}
         ElementAncestry::ProvenSemanticOnly if action == BackgroundAction::AxSemantic => {}
         ElementAncestry::ProvenSemanticOnly => {
             return refuse(
@@ -279,7 +317,48 @@ pub fn decide_background_input(
                 Some("accessibility"),
             );
         }
-        ElementAncestry::OutsideTargetWindow | ElementAncestry::Unproven => {
+        ElementAncestry::AdoptedWindow { .. } if action == BackgroundAction::AxSemantic => {}
+        ElementAncestry::AdoptedWindow { owner_window_id } => {
+            return refuse(
+                refusal_codes::ELEMENT_IN_ATTACHED_WINDOW,
+                format!(
+                    "the addressed element is in window {owner_window_id}, a bubble or popover \
+                     attached to window {target_window}; pointer and key input sent to window \
+                     {target_window} would land under it, so none was sent. Use an \
+                     accessibility action on the element instead: a single left click on its \
+                     element_token (pressed through accessibility) or set_value",
+                    target_window = target.window_id
+                ),
+                None,
+            );
+        }
+        ElementAncestry::OpenAppMenu if action == BackgroundAction::AxSemantic => {}
+        ElementAncestry::OpenAppMenu => {
+            return refuse(
+                refusal_codes::ELEMENT_IN_OPEN_MENU,
+                format!(
+                    "the addressed element is in a menu the app has open over window {}; \
+                     pointer and key input sent to that window would not reach the menu, so \
+                     none was sent. Use an accessibility action on the element instead: a \
+                     single left click on its element_token (pressed through accessibility)",
+                    target.window_id
+                ),
+                None,
+            );
+        }
+        ElementAncestry::OutsideTargetWindow { owner_window_id } => {
+            return refuse(
+                refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
+                format!(
+                    "the addressed element belongs to window {owner_window_id}, a separate \
+                     window of this app, not to window {}; read window {owner_window_id} with \
+                     get_window_state and address the element there",
+                    target.window_id
+                ),
+                Some("get_window_state"),
+            );
+        }
+        ElementAncestry::Unproven => {
             return refuse(
                 refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
                 format!(
@@ -292,7 +371,7 @@ pub fn decide_background_input(
         }
     }
 
-    if !facts.ax_window_present {
+    if !facts.ax_window_present && !app_menu_action {
         return refuse(
             refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED,
             format!(
@@ -564,6 +643,80 @@ mod tests {
         }
     }
 
+    /// An item of the app's menu bar is the app's: once an earlier action
+    /// closed or hid the requested window (still listed but no longer among
+    /// the app's AX windows, or gone), an accessibility press on it still runs,
+    /// as it would through another window of the app. Pointer and key input
+    /// stay held to the window, and a locked screen still refuses.
+    #[test]
+    fn app_menu_bar_item_takes_an_accessibility_action_after_its_window_closed() {
+        for window_server in [
+            WindowServerOwnership::SamePid,
+            WindowServerOwnership::NotFound,
+        ] {
+            let facts = BackgroundTargetFacts {
+                window_server: window_server.clone(),
+                ax_window_present: false,
+                element: ElementAncestry::AppMenuBar,
+                ..matched_facts()
+            };
+            assert!(
+                decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute(),
+                "{window_server:?}"
+            );
+            for action in [
+                BackgroundAction::WindowPointer,
+                BackgroundAction::InsertText,
+                BackgroundAction::GenericKey,
+            ] {
+                assert!(
+                    !decide_background_input(TARGET, &facts, action).is_execute(),
+                    "{window_server:?} {action:?}"
+                );
+            }
+            let locked = BackgroundTargetFacts {
+                screen_locked: true,
+                ..facts
+            };
+            assert_eq!(
+                code_of(decide_background_input(
+                    TARGET,
+                    &locked,
+                    BackgroundAction::AxSemantic
+                )),
+                refusal_codes::SCREEN_LOCKED
+            );
+        }
+        // An element of the window itself gets no such pass.
+        let facts = BackgroundTargetFacts {
+            ax_window_present: false,
+            element: ElementAncestry::ProvenDescendant,
+            ..matched_facts()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &facts,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED
+        );
+        // A window another process now owns still refuses.
+        let facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::ForeignPid { owner_pid: 900 },
+            element: ElementAncestry::AppMenuBar,
+            ..matched_facts()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &facts,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::OWNER_PID_MISMATCH
+        );
+    }
+
     /// Minimized/hidden targets retain exact semantic AX actions; raw keys and
     /// the routed pointer refuse rather than restoring the window.
     #[test]
@@ -653,7 +806,9 @@ mod tests {
                 ..facts.clone()
             },
             BackgroundTargetFacts {
-                element: ElementAncestry::OutsideTargetWindow,
+                element: ElementAncestry::OutsideTargetWindow {
+                    owner_window_id: 91,
+                },
                 ..facts.clone()
             },
         ] {
@@ -685,7 +840,9 @@ mod tests {
     #[test]
     fn unproven_element_ancestry_refuses_all_routes() {
         for element in [
-            ElementAncestry::OutsideTargetWindow,
+            ElementAncestry::OutsideTargetWindow {
+                owner_window_id: 91,
+            },
             ElementAncestry::Unproven,
         ] {
             let facts = BackgroundTargetFacts {
@@ -710,6 +867,86 @@ mod tests {
             ..matched_facts()
         };
         assert!(decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute());
+    }
+
+    /// An element of another, unattached window is refused with that window
+    /// named, so the caller can address it there instead of re-reading the
+    /// same window and getting the same refusal.
+    #[test]
+    fn element_of_another_window_is_refused_naming_its_window() {
+        let facts = BackgroundTargetFacts {
+            element: ElementAncestry::OutsideTargetWindow {
+                owner_window_id: 91,
+            },
+            ..matched_facts()
+        };
+        match decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic) {
+            BackgroundInputDecision::Refuse(refusal) => {
+                assert_eq!(refusal.code, refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW);
+                assert!(refusal.reason.contains("belongs to window 91"));
+                assert!(refusal
+                    .reason
+                    .contains("read window 91 with get_window_state"));
+                assert!(refusal.reason.contains("not to window 700"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// An element of a bubble the target window adopts takes semantic AX
+    /// actions only: pointer and key input stamped for the target would land
+    /// on the page under the bubble, so every other route is refused and the
+    /// refusal says to use an accessibility action instead.
+    #[test]
+    fn adopted_window_element_takes_only_semantic_actions() {
+        let facts = BackgroundTargetFacts {
+            element: ElementAncestry::AdoptedWindow {
+                owner_window_id: 91,
+            },
+            ..matched_facts()
+        };
+        assert!(decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute());
+        for action in ALL_ACTIONS
+            .into_iter()
+            .chain([BackgroundAction::ExactWindowKeys])
+            .filter(|action| *action != BackgroundAction::AxSemantic)
+        {
+            match decide_background_input(TARGET, &facts, action) {
+                BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, refusal_codes::ELEMENT_IN_ATTACHED_WINDOW);
+                    assert!(refusal.reason.contains("window 91, a bubble or popover"));
+                    assert!(refusal.reason.contains("so none was sent"));
+                    assert!(refusal.advice.is_none());
+                }
+                other => panic!("{action:?} expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    /// An item of a menu the app has open (a web `<select>`'s list) is the
+    /// target window's to press through accessibility; pointer and key input
+    /// for the window would not reach the menu, so they are refused.
+    #[test]
+    fn open_app_menu_item_takes_only_semantic_actions() {
+        let facts = BackgroundTargetFacts {
+            element: ElementAncestry::OpenAppMenu,
+            ..matched_facts()
+        };
+        assert!(decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute());
+        for action in ALL_ACTIONS
+            .into_iter()
+            .chain([BackgroundAction::ExactWindowKeys])
+            .filter(|action| *action != BackgroundAction::AxSemantic)
+        {
+            match decide_background_input(TARGET, &facts, action) {
+                BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, refusal_codes::ELEMENT_IN_OPEN_MENU);
+                    assert!(refusal.reason.contains("a menu the app has open"));
+                    assert!(refusal.advice.is_none());
+                }
+                other => panic!("{action:?} expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     /// A Catalyst pop-up menu item is listed by the window but draws in its
@@ -759,7 +996,9 @@ mod tests {
             target_minimized: Some(true),
             app_hidden: Some(true),
             competing_keyboard_destinations: 3,
-            element: ElementAncestry::OutsideTargetWindow,
+            element: ElementAncestry::OutsideTargetWindow {
+                owner_window_id: 91,
+            },
             screen_locked: false,
         };
         assert_eq!(
