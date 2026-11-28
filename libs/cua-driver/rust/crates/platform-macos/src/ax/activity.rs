@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Reading a window after an action once what the action set off is over.
 //!
 //! An action returns when the app has taken it, not when the app has shown

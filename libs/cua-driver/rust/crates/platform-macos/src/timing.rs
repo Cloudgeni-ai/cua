@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Thread sleeps that wake on time.
 //!
 //! `std::thread::sleep` (nanosleep) lets the kernel defer the wake-up: on a

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! The element under a screen point in one window.
 //!
 //! `AXUIElementCopyElementAtPosition` answers for an application: it returns
