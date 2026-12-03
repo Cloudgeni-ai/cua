@@ -15,6 +15,7 @@ const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const SIMULATOR_BUNDLE_ID: &str = "com.apple.iphonesimulator";
 const IPHONE_MIRRORING_BUNDLE_ID: &str = "com.apple.ScreenContinuity";
 const UTM_BUNDLE_ID: &str = "com.utmapp.UTM";
+const TART_BUNDLE_ID: &str = "com.github.cirruslabs.tart";
 const SHIFT_KEY_CODE: u16 = 56;
 
 /// Default key down→up gap and inter-key pacing.
@@ -50,10 +51,10 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
 
 /// Apps that pass key presses on to another device as physical keys: Screen
 /// Sharing (to the remote Mac), the iOS Simulator (to the simulated device's
-/// hardware keyboard), iPhone Mirroring (to the paired iPhone) and UTM (to the
-/// virtual machine's keyboard). They forward each event's virtual key code
-/// and rebuild modifiers from modifier key transitions; the Unicode text a
-/// synthetic event carries and the modifier flags on its base key are
+/// hardware keyboard), iPhone Mirroring (to the paired iPhone), and UTM and
+/// Tart (to the virtual machine's keyboard). They forward each event's virtual
+/// key code and rebuild modifiers from modifier key transitions; the Unicode
+/// text a synthetic event carries and the modifier flags on its base key are
 /// dropped. So text sent the usual way (a Unicode payload on key code 0, the
 /// A key) arrives as "aaaa", and cmd+V as a plain "v" or nothing.
 fn forwards_key_codes_bundle_id(bundle_id: &str) -> bool {
@@ -61,6 +62,7 @@ fn forwards_key_codes_bundle_id(bundle_id: &str) -> bool {
         || bundle_id == SIMULATOR_BUNDLE_ID
         || bundle_id == IPHONE_MIRRORING_BUNDLE_ID
         || bundle_id == UTM_BUNDLE_ID
+        || bundle_id == TART_BUNDLE_ID
 }
 
 /// Whether `pid` forwards physical key codes (see
@@ -549,10 +551,26 @@ fn type_text_physical_pid(pid: i32, text: &str, inter_char_delay_ms: u64) -> any
 /// state, so the flags cannot be left to the default source to derive.
 fn physical_text_flags(event: &PhysicalTextEvent) -> CGEventFlags {
     if event.shift {
-        CGEventFlags::CGEventFlagShift
+        CGEventFlags::CGEventFlagShift | left_modifier_device_flag(SHIFT_KEY_CODE)
     } else {
         CGEventFlags::CGEventFlagNull
     }
+}
+
+/// The device-dependent bit a real keyboard sets in an event's flags while
+/// the left-hand modifier with `key_code` is held (`NX_DEVICELCTLKEYMASK` and
+/// the others in IOLLEvent.h). An app that forwards key codes may read a
+/// modifier only from these bits: Tart's Virtualization.framework view took a
+/// Shift or Control transition that carried only the device-independent flag
+/// as no modifier at all, so "H" arrived as "h" and Control-U as "u".
+fn left_modifier_device_flag(key_code: u16) -> CGEventFlags {
+    CGEventFlags::from_bits_retain(match key_code {
+        59 => 0x01, // left Control
+        56 => 0x02, // left Shift
+        55 => 0x08, // left Command
+        58 => 0x20, // left Option
+        _ => 0,
+    })
 }
 
 /// Press a key chord to `pid` as physical transitions (an app that forwards
@@ -576,7 +594,10 @@ fn physical_chord(key: &str, modifiers: &[&str]) -> anyhow::Result<Vec<(u16, boo
             continue;
         };
         if !modifier_keys.iter().any(|&(code, _)| code == modifier_code) {
-            modifier_keys.push((modifier_code, flag));
+            modifier_keys.push((
+                modifier_code,
+                flag | left_modifier_device_flag(modifier_code),
+            ));
         }
     }
     Ok(bare_chord_transitions(key_code, &modifier_keys))
@@ -1233,11 +1254,20 @@ mod tests {
         assert!(forwards_key_codes_bundle_id("com.utmapp.UTM"));
     }
 
+    /// Tart shows a virtual machine in a Virtualization.framework view, which
+    /// reads only each key event's key code: "Hello 42" typed into a Linux
+    /// guest's console arrived as "aaaaaaaa", and a Shift flag on a letter's
+    /// own key was dropped ("h" for "H").
+    #[test]
+    fn tart_forwards_key_codes() {
+        assert!(forwards_key_codes_bundle_id("com.github.cirruslabs.tart"));
+    }
+
     /// A chord to an app that forwards key codes is real modifier presses
     /// around the key, each carrying the modifiers held at that point.
     #[test]
     fn a_forwarded_chord_presses_its_modifiers_as_keys() {
-        let cmd = CGEventFlags::CGEventFlagCommand;
+        let cmd = CGEventFlags::CGEventFlagCommand | CGEventFlags::from_bits_retain(0x08);
         let none = CGEventFlags::CGEventFlagNull;
         assert_eq!(
             physical_chord("v", &["cmd"]).unwrap(),
@@ -1248,7 +1278,7 @@ mod tests {
                 (55, false, none)
             ]
         );
-        let shift = CGEventFlags::CGEventFlagShift;
+        let shift = CGEventFlags::CGEventFlagShift | CGEventFlags::from_bits_retain(0x02);
         assert_eq!(
             physical_chord("+", &[]).unwrap(),
             vec![
@@ -1273,7 +1303,7 @@ mod tests {
             .iter()
             .map(|event| (event.key_code, physical_text_flags(event)))
             .collect();
-        let shift = CGEventFlags::CGEventFlagShift;
+        let shift = CGEventFlags::CGEventFlagShift | CGEventFlags::from_bits_retain(0x02);
         assert_eq!(
             flags,
             vec![
@@ -1287,5 +1317,29 @@ mod tests {
             .unwrap()
             .iter()
             .all(|event| event.key_code == 12 && physical_text_flags(event).is_empty()));
+    }
+
+    /// A forwarded modifier carries the device bit of the left-hand key, as a
+    /// real keyboard's events do: Control is 0x01, Shift 0x02, Command 0x08
+    /// and Option 0x20, beside the device-independent flag.
+    #[test]
+    fn a_forwarded_modifier_carries_its_left_device_bit() {
+        let held = |modifier: &str| physical_chord("a", &[modifier]).unwrap()[1].2;
+        assert_eq!(
+            held("ctrl"),
+            CGEventFlags::CGEventFlagControl | CGEventFlags::from_bits_retain(0x01)
+        );
+        assert_eq!(
+            held("shift"),
+            CGEventFlags::CGEventFlagShift | CGEventFlags::from_bits_retain(0x02)
+        );
+        assert_eq!(
+            held("cmd"),
+            CGEventFlags::CGEventFlagCommand | CGEventFlags::from_bits_retain(0x08)
+        );
+        assert_eq!(
+            held("alt"),
+            CGEventFlags::CGEventFlagAlternate | CGEventFlags::from_bits_retain(0x20)
+        );
     }
 }
