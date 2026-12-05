@@ -161,17 +161,22 @@ impl Tool for TypeTextTool {
                 cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
                     .into_owned();
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
-            if let Some(refusal) = synthesis_preflight(
-                TextDeliveryRoute::UnicodeSynthesis,
-                text.chars().count(),
-                delay_ms,
-            ) {
+            let route = desktop_text_route(
+                apps::frontmost_pid()
+                    .and_then(apps::bundle_id_for_pid)
+                    .as_deref(),
+            );
+            if let Some(refusal) = synthesis_preflight(route, text.chars().count(), delay_ms) {
                 return synthesis_refusal_result("hid", &refusal, AxAttempt::NotAttempted);
             }
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
             let result = tokio::task::spawn_blocking(move || {
-                crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
+                if route == TextDeliveryRoute::PhysicalSynthesis {
+                    crate::input::keyboard::type_text_physical_global(prompt, &text, delay_ms)
+                } else {
+                    crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
+                }
             })
             .await;
             return match result {
@@ -628,6 +633,19 @@ enum TextDeliveryRoute {
     AtomicAx,
     UnicodeSynthesis,
     PhysicalSynthesis,
+}
+
+/// How desktop-scope text goes to the frontmost app. An app that forwards key
+/// codes to a guest (Screen Sharing, the iOS Simulator, iPhone Mirroring, UTM,
+/// Tart) drops the Unicode payload of a keycode-0 event, so Unicode text typed
+/// into it on the desktop arrived as "aaaa"; it gets physical key transitions
+/// instead. Every other app keeps the layout-independent Unicode path.
+fn desktop_text_route(frontmost_bundle_id: Option<&str>) -> TextDeliveryRoute {
+    if frontmost_bundle_id.is_some_and(crate::input::keyboard::forwards_key_codes_bundle_id) {
+        TextDeliveryRoute::PhysicalSynthesis
+    } else {
+        TextDeliveryRoute::UnicodeSynthesis
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2282,6 +2300,37 @@ fn no_focused_text_input_refusal(
 
 #[cfg(test)]
 mod tests {
+    use super::{desktop_text_route, TextDeliveryRoute};
+
+    /// Desktop-scope text into a frontmost Tart window (a macOS guest whose
+    /// only keyboard is Virtualization.framework's Mac keyboard) arrived as
+    /// repeated "a": it went out as Unicode on keycode 0. Apps that forward
+    /// key codes get physical keys; ordinary apps keep Unicode.
+    #[test]
+    fn desktop_text_into_a_key_forwarder_is_physical_keys() {
+        for forwarder in [
+            "com.github.cirruslabs.tart",
+            "com.utmapp.UTM",
+            "com.apple.ScreenSharing",
+            "com.apple.iphonesimulator",
+            "com.apple.ScreenContinuity",
+        ] {
+            assert_eq!(
+                desktop_text_route(Some(forwarder)),
+                TextDeliveryRoute::PhysicalSynthesis,
+                "{forwarder}"
+            );
+        }
+        assert_eq!(
+            desktop_text_route(Some("com.apple.Safari")),
+            TextDeliveryRoute::UnicodeSynthesis
+        );
+        assert_eq!(
+            desktop_text_route(None),
+            TextDeliveryRoute::UnicodeSynthesis
+        );
+    }
+
     #[test]
     fn unfocused_window_needs_a_confirmed_key_window() {
         assert!(super::unfocused_window_accepts_keys(

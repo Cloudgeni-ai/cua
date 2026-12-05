@@ -81,7 +81,7 @@ pub fn key_forwarder_for_pid(pid: i32) -> Option<KeyForwarder> {
 /// text a synthetic event carries and the modifier flags on its base key are
 /// dropped. So text sent the usual way (a Unicode payload on key code 0, the
 /// A key) arrives as "aaaa", and cmd+V as a plain "v" or nothing.
-fn forwards_key_codes_bundle_id(bundle_id: &str) -> bool {
+pub(crate) fn forwards_key_codes_bundle_id(bundle_id: &str) -> bool {
     bundle_id == SCREEN_SHARING_BUNDLE_ID
         || bundle_id == IOS_SIMULATOR_BUNDLE_ID
         || bundle_id == IPHONE_MIRRORING_BUNDLE_ID
