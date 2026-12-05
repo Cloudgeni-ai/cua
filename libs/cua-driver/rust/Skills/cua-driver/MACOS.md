@@ -607,6 +607,17 @@ sent (`select_menu_would_raise_window`): choose the option with
 closed control and never opens the menu. Native popups and context menus
 still open and flash the window briefly.
 
+A pixel `click` is checked the same way against the element under the
+point in the target window, even where another window of the browser is
+over it there. Such a window is read from its accessibility tree, which
+has no drawing order: an element the page draws over a `<select>` that
+comes before it in the page is taken for the `<select>`, and the click is
+refused; click that element by `element_token` instead. Where the tree is
+too large to read down to the point inside a page, the click is refused
+as well (`point_unverified_in_covered_page`), since a `<select>` there
+cannot be ruled out. Native windows and the browser's toolbar are not
+affected.
+
 ### Apps that activate themselves
 
 Some apps activate themselves in answer to input, even in the background:
@@ -982,7 +993,11 @@ above (`invoke_menu` with a path such as `["Go", "Downloads"]`).
 
 ### LibreOffice, Numbers and other editors in the background
 
-With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. A command key whose menu route is refused (item disabled while the app is in the background) falls through to key events in that window. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A shortcut (a command-key combination such as Chrome's cmd+L) goes to the app's main window, not its key window, so a window that is not main is made main for the post as well and stays main, as after a background press (it comes to the top of the app's own windows, behind the user's app); when that is not confirmed, or the app is the user's front app (making another of its windows main would move the window the user works in), the call is refused with `window_not_main` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. A command key whose menu route is refused (item disabled while the app is in the background) falls through to key events in that window. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+
+### iOS Simulator and Screen Sharing: keys are physical keys
+
+The iOS Simulator passes key presses on to the simulated device's hardware keyboard, and Screen Sharing to the remote Mac, by key code; both rebuild modifiers from modifier key presses. Keys posted to them in the background are therefore each character's own key on the US keyboard layout, with real Shift presses around a shifted character, and a `hotkey` or `press_key` chord presses its modifier keys around the key (a background `cmd+v` reaches the device as Cmd+V, not as a typed `v`). Text with a character that has no key on that layout (`é`, an emoji) fails before any key is sent. Screen Sharing text and modifier chords still need `delivery_mode:"foreground"`.
 
 ### Preview: export before resizing
 

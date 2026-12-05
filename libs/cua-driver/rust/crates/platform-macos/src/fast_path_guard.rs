@@ -323,7 +323,7 @@ impl CropSource for WindowCrops {
         full.crop(x, y, w, h)
     }
     fn sleep_ms(&mut self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+        crate::timing::sleep(std::time::Duration::from_millis(ms));
     }
 }
 

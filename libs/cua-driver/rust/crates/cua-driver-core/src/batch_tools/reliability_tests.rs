@@ -497,6 +497,31 @@ async fn a_menu_bar_item_token_runs_as_invoke_menu() {
     );
 }
 
+#[tokio::test]
+async fn a_refused_menu_bar_token_stops_the_batch_when_refinding_is_off() {
+    let harness = Harness::new();
+    crate::window_state_view::remember_for_test(
+        "s0000a0e2",
+        80,
+        90,
+        "- [0] AXWindow \"Doc\"\n- [27] AXMenuBar\n  - [700] AXMenuBarItem \"Sheet\"\n    - [701] AXMenu\n      - [771] AXMenuItem \"Delete Sheet\"\n",
+    );
+    let refused = "Background input refused (element_outside_target_window): the addressed element could not be proven to belong to window 90";
+    let result = harness
+        .run(json!({
+            "refind_stale": false,
+            "steps": [{"tool": "click", "args": {"pid": 80, "window_id": 90, "element_token": "s0000a0e2:771", "fail_message": refused}}]
+        }))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.hits("invoke_menu"), 0, "{}", text(&result));
+    assert!(
+        text(&result).contains("element_outside_target_window"),
+        "{}",
+        text(&result)
+    );
+}
+
 // ── stale element targets ────────────────────────────────────────────────
 
 /// A window whose list re-renders on every click: element handles from an
@@ -512,6 +537,12 @@ struct RerenderState {
     /// Labels of the current snapshot, by row.
     rows: Vec<(&'static str, &'static str)>,
     clicked: Vec<String>,
+    /// Clicks that re-render the window just before they land, so the
+    /// token they carry is from the snapshot before.
+    rerender_on_click: u32,
+    /// From this snapshot on, these rows replace `rows` (a list that a
+    /// search filters a moment after it was typed).
+    later_rows: Option<(u32, Vec<(&'static str, &'static str)>)>,
     /// Every click's arguments, in order.
     sent: Vec<Value>,
     /// Refuse a live token's click unless it asks for the foreground, as a
@@ -532,6 +563,11 @@ impl Tool for Rerender {
         match self.def.name.as_str() {
             "get_window_state" => {
                 state.snapshot += 1;
+                if let Some((from, rows)) = state.later_rows.clone() {
+                    if state.snapshot >= from {
+                        state.rows = rows;
+                    }
+                }
                 let snapshot = format!("s{:08x}", state.snapshot);
                 let elements: Vec<Value> = state
                     .rows
@@ -553,6 +589,10 @@ impl Tool for Rerender {
                 }))
             }
             "click" => {
+                if state.rerender_on_click > 0 {
+                    state.rerender_on_click -= 1;
+                    state.snapshot += 1;
+                }
                 let token = args["element_token"]
                     .as_str()
                     .unwrap_or_default()
@@ -656,6 +696,34 @@ async fn a_stale_element_token_is_found_again_by_its_role_and_label() {
 }
 
 #[tokio::test]
+async fn a_stale_token_stops_the_batch_when_refinding_is_off() {
+    let (registry, state) = rerender_registry(vec![("AXButton", "Delete")]);
+    crate::window_state_view::remember_for_test(
+        "s0000002e",
+        42,
+        7,
+        "- [0] AXWindow \"Daymark\"\n  - [5] AXButton \"Delete\" [actions=[press]]\n",
+    );
+    let result = registry
+        .invoke(
+            super::super::RUN_STEPS_TOOL,
+            json!({
+                "refind_stale": false,
+                "steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7, "element_token": "s0000002e:5"}}]
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        text(&result).contains("element_outside_target_window"),
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains("went stale"), "{}", text(&result));
+    assert!(state.lock().unwrap().clicked.is_empty());
+}
+
+#[tokio::test]
 async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_token() {
     let rows = vec![
         ("AXButton", "Update event"),
@@ -744,5 +812,90 @@ async fn a_stale_token_is_not_retried_when_its_label_is_ambiguous_or_unknown() {
             text(&result)
         );
     }
+    assert!(state.lock().unwrap().clicked.is_empty());
+}
+
+#[tokio::test]
+async fn a_named_step_whose_page_rerendered_before_the_press_finds_it_again() {
+    // A page that loaded under the step: its lookup read the element, then
+    // the page re-rendered before the press landed. Refinding tokens is off,
+    // as browserd runs batches, but the step named its element by role and
+    // name, so that description finds it again.
+    let (registry, state) = rerender_registry(vec![
+        ("AXLink", "Accounts"),
+        ("AXTextField", "Search accounts"),
+    ]);
+    state.lock().unwrap().rerender_on_click = 1;
+    let result = registry
+        .invoke(
+            super::super::RUN_STEPS_TOOL,
+            json!({
+                "refind_stale": false,
+                "steps": [{"click": {"pid": 42, "window_id": 7, "role": "textfield", "name": "Search accounts", "exact": true}}]
+            }),
+        )
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(state.lock().unwrap().clicked, vec!["Search accounts"]);
+    assert!(
+        text(&result).contains("the page changed before the press, so"),
+        "{}",
+        text(&result)
+    );
+
+    // It looks again once: a page that keeps re-rendering stops the batch.
+    state.lock().unwrap().rerender_on_click = 2;
+    let result = registry
+        .invoke(
+            super::super::RUN_STEPS_TOOL,
+            json!({
+                "refind_stale": false,
+                "steps": [{"click": {"pid": 42, "window_id": 7, "role": "link", "name": "Accounts", "exact": true}}]
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        text(&result).contains("element_outside_target_window"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(state.lock().unwrap().clicked, vec!["Search accounts"]);
+}
+
+#[tokio::test]
+async fn a_named_step_waits_for_a_filtering_list_to_narrow_to_one() {
+    // A search typed a moment ago: the list still shows both accounts of
+    // that name, then filters to the one searched for.
+    let (registry, state) = rerender_registry(vec![
+        ("AXLink", "Juniper Printing"),
+        ("AXLink", "Juniper Printing"),
+    ]);
+    state.lock().unwrap().later_rows = Some((43, vec![("AXLink", "Juniper Printing")]));
+    let result = registry
+        .invoke(
+            super::super::RUN_STEPS_TOOL,
+            json!({"steps": [{"click": {"pid": 42, "window_id": 7, "role": "link", "name": "Juniper Printing", "exact": true}}]}),
+        )
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(state.lock().unwrap().clicked, vec!["Juniper Printing"]);
+
+    // Two that stay: once the window has settled, the step says which match.
+    let (registry, state) = rerender_registry(vec![("AXButton", "OK"), ("AXButton", "OK")]);
+    let started = std::time::Instant::now();
+    let result = registry
+        .invoke(
+            super::super::RUN_STEPS_TOOL,
+            json!({"steps": [{"click": {"pid": 42, "window_id": 7, "role": "button", "name": "OK", "exact": true}}]}),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        text(&result).contains("2 elements match"),
+        "{}",
+        text(&result)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
     assert!(state.lock().unwrap().clicked.is_empty());
 }

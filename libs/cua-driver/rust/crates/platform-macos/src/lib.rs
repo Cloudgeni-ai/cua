@@ -73,6 +73,9 @@ pub mod session_resources;
 mod step_latency_bench;
 #[cfg(target_os = "macos")]
 pub mod terminal;
+
+#[cfg(target_os = "macos")]
+pub mod timing;
 #[cfg(target_os = "macos")]
 pub mod tools;
 #[cfg(target_os = "macos")]

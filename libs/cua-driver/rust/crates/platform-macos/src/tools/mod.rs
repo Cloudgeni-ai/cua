@@ -25,6 +25,7 @@ mod scroll;
 mod set_value;
 mod set_window_frame;
 mod type_text;
+pub(crate) use type_text::is_chromium_identity;
 // `screenshot` / `screenshot_compat` modules removed in PR #1692 —
 // `get_window_state` capture_mode:"vision" is the canonical screenshot
 // path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
@@ -617,12 +618,15 @@ pub(crate) fn window_keyboard_action(
 
 /// Make `window_id` the app's key window, confirmed, for pid-routed keys.
 /// `Ok(None)` when no window is addressed or the SPIs are missing (keys go
-/// where they always did). `Err` carries the refusal text: no key may be
-/// posted, it could reach a sibling window.
+/// where they always did). `Err` says why it could not be confirmed: no key
+/// may be posted, it could reach a sibling window.
 pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
+) -> Result<
+    Option<crate::input::skylight::WindowKeyScope>,
+    crate::input::skylight::KeyWindowUnconfirmed,
+> {
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
@@ -631,7 +635,12 @@ pub(crate) fn key_scope(
             let activation = (crate::input::pointer_toolkit::detect(pid)
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::ActivationLease::acquire(pid, wid))
-            .transpose()?;
+            .transpose()
+            .map_err(|reason| crate::input::skylight::KeyWindowUnconfirmed {
+                focus_unknown: false,
+                not_main: false,
+                reason,
+            })?;
             let mut scope =
                 crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
             if let Some(lease) = activation {
@@ -644,8 +653,8 @@ pub(crate) fn key_scope(
 }
 
 /// [`key_scope`] for an async tool: runs the blocking prime off the runtime and
-/// turns an unconfirmed key window into the structured `window_not_key`
-/// refusal. Foreground requests and pid-only calls hold no scope.
+/// turns an unconfirmed key window into the structured `window_not_key` (or
+/// `key_focus_unknown`) refusal. Foreground requests and pid-only calls hold no scope.
 pub(crate) async fn acquire_key_scope(
     pid: i32,
     window_id: Option<u32>,
@@ -659,14 +668,10 @@ pub(crate) async fn acquire_key_scope(
         Ok(Err(_)) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Ok(Err(reason)) => Err(background_refusal_result(
+        Ok(Err(unconfirmed)) => Err(background_refusal_result(
             pid,
             wid,
-            &cua_driver_core::background_input::BackgroundRefusal {
-                code: WINDOW_NOT_KEY,
-                reason,
-                advice: Some("foreground"),
-            },
+            &key_window_refusal(unconfirmed),
         )),
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -738,6 +743,35 @@ fn own_popup_refusal(
 /// key window: no key is sent, none could be proven to reach it.
 pub(crate) const WINDOW_NOT_KEY: &str = "window_not_key";
 
+/// Refusal code when the app named no focused window (or did not answer in
+/// time), so where keys would go is unknown: none is sent.
+pub(crate) const KEY_FOCUS_UNKNOWN: &str = "key_focus_unknown";
+
+/// Refusal code when the addressed window is not the app's main window and
+/// could not be made main (or the app is the user's front app): a shortcut
+/// would act on the main window, so no key is sent.
+pub(crate) const WINDOW_NOT_MAIN: &str = "window_not_main";
+
+/// The refusal for a window that could not be confirmed as the app's key
+/// window: [`KEY_FOCUS_UNKNOWN`] when the app named no focused window,
+/// [`WINDOW_NOT_MAIN`] when it could not be made the main window, otherwise
+/// [`WINDOW_NOT_KEY`] (another of its windows has focus).
+pub(crate) fn key_window_refusal(
+    unconfirmed: crate::input::skylight::KeyWindowUnconfirmed,
+) -> cua_driver_core::background_input::BackgroundRefusal {
+    cua_driver_core::background_input::BackgroundRefusal {
+        code: if unconfirmed.not_main {
+            WINDOW_NOT_MAIN
+        } else if unconfirmed.focus_unknown {
+            KEY_FOCUS_UNKNOWN
+        } else {
+            WINDOW_NOT_KEY
+        },
+        reason: unconfirmed.reason,
+        advice: Some("foreground"),
+    }
+}
+
 /// Acquire the per-PID mutation coordinator, gather fresh exact-target facts,
 /// and ask the pure core for one background decision. `element_ptr` must stay
 /// retained by the caller until the returned lease is dropped.
@@ -808,6 +842,49 @@ pub(crate) async fn focus_by_pixel(
                 )
                 .await?;
         }
+    }
+    // An app that shows another device's screen (the iOS Simulator, Screen
+    // Sharing, iPhone Mirroring, UTM) leaves that device's fields out of its
+    // accessibility tree. Its own focused element is the device view, which
+    // covers every point, and focusing an element of it moves nothing on the
+    // device: the keys then went to whichever device field had the focus, or
+    // the focus step failed and nothing was typed. Only a click at the point
+    // moves the device's focus, so the point is clicked.
+    if pixel_focus_route(crate::input::keyboard::forwards_key_codes(pid))
+        == PixelFocusRoute::DeviceClick
+    {
+        let mut click_args = serde_json::json!({
+            "pid": pid, "x": x, "y": y,
+            "delivery_mode": if foreground { "foreground" } else { "background" },
+            "action": "press",
+        });
+        if let Some(wid) = window_id {
+            click_args["window_id"] = serde_json::json!(wid);
+        }
+        if let Some(ref s) = session {
+            click_args["session"] = serde_json::json!(s);
+        }
+        if let Some(ref s) = session_id {
+            click_args["_session_id"] = serde_json::json!(s);
+        }
+        if from_zoom {
+            click_args["from_zoom"] = serde_json::json!(true);
+        }
+        let click_tool = click::ClickTool::new(state.clone());
+        let click = click_tool.invoke(click_args);
+        let focus = if let Some(lease) = mutation_lease {
+            crate::background_mutation::with_held_lease(lease.pid, click).await
+        } else {
+            click.await
+        };
+        if focus.is_error == Some(true) {
+            return Err(cua_driver_core::protocol::ToolResult::error(format!(
+                "focus pixel-click at ({x:.0},{y:.0}) failed."
+            )));
+        }
+        // The device takes the tap a moment after the click is posted.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        return Ok(());
     }
     // The requested field may already hold keyboard focus, for example after
     // a pixel hotkey Cmd+A. Any focus action is then redundant, and the real
@@ -1014,6 +1091,40 @@ fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
 /// reporting a zero-sized focused element escalates rather than false-confirms.
 fn point_within_rect([rx, ry, rw, rh]: [f64; 4], x: f64, y: f64) -> bool {
     rw > 0.0 && rh > 0.0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+/// How [`focus_by_pixel`] moves the keyboard focus to a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PixelFocusRoute {
+    /// Focus the element under the point through accessibility, with the
+    /// foreground real-click fallback.
+    Accessibility,
+    /// Click the point: the app shows another device's screen, whose fields
+    /// accessibility cannot focus.
+    DeviceClick,
+}
+
+fn pixel_focus_route(forwards_key_codes: bool) -> PixelFocusRoute {
+    if forwards_key_codes {
+        PixelFocusRoute::DeviceClick
+    } else {
+        PixelFocusRoute::Accessibility
+    }
+}
+
+#[cfg(test)]
+mod pixel_focus_route_tests {
+    use super::{pixel_focus_route, PixelFocusRoute};
+
+    /// A Simulator sign-in sheet: pixel typing into its password field went
+    /// through an accessibility focus of the device view, which moved nothing
+    /// on the device, so the text went to the email field (or the focus step
+    /// failed). An app that forwards keys to a device clicks the point.
+    #[test]
+    fn a_device_screen_is_focused_by_a_click() {
+        assert_eq!(pixel_focus_route(true), PixelFocusRoute::DeviceClick);
+        assert_eq!(pixel_focus_route(false), PixelFocusRoute::Accessibility);
+    }
 }
 
 /// Default long-edge cap for screenshots; see [`DriverConfig::max_image_dimension`].
@@ -1332,6 +1443,9 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
+    // Make the first read after an action wait for what the action set off
+    // (see `ax::activity`).
+    crate::ax::activity::install();
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1569,6 +1683,31 @@ pub fn register_all(
 }
 
 #[cfg(test)]
+mod key_window_refusal_tests {
+    use crate::input::skylight::KeyWindowUnconfirmed;
+
+    /// An app that names no focused window is not said to have another
+    /// window focused: its refusal has its own code.
+    #[test]
+    fn an_unknown_focus_has_its_own_code() {
+        for (focus_unknown, not_main, code) in [
+            (true, false, super::KEY_FOCUS_UNKNOWN),
+            (false, false, super::WINDOW_NOT_KEY),
+            (false, true, super::WINDOW_NOT_MAIN),
+        ] {
+            let refusal = super::key_window_refusal(KeyWindowUnconfirmed {
+                focus_unknown,
+                not_main,
+                reason: "r".into(),
+            });
+            assert_eq!(refusal.code, code);
+            assert_eq!(refusal.reason, "r");
+            assert_eq!(refusal.advice, Some("foreground"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod open_menu_refusal_tests {
     use super::{background_refusal_result, decide_with_open_menu};
     use cua_driver_core::background_input::{
@@ -1627,7 +1766,7 @@ mod open_menu_refusal_tests {
             ElementAncestry::NotAddressed,
             ElementAncestry::ProvenDescendant,
             ElementAncestry::ProvenSemanticOnly,
-            ElementAncestry::OutsideTargetWindow,
+            ElementAncestry::OutsideTargetWindow { owner_window_id: 9 },
             ElementAncestry::Unproven,
         ] {
             for screen_locked in [false, true] {

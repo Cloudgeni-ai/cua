@@ -234,7 +234,7 @@ fn click_at_xy_desktop_inner(
     // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
     // warped point, not the pre-warp one.
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         if !modifiers.is_empty() {
             // Prime AppKit's cursor-tracking state after the physical modifiers
@@ -249,7 +249,7 @@ fn click_at_xy_desktop_inner(
             .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
             moved.set_flags(flags);
             dispatch_mouse_event(PostRoute::Hid, 0, &moved);
-            std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+            crate::timing::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
         }
 
         for pair_index in 0..count.max(1) {
@@ -261,7 +261,7 @@ fn click_at_xy_desktop_inner(
                 (pair_index + 1) as i64,
             );
             dispatch_mouse_event(PostRoute::Hid, 0, &down);
-            std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+            crate::timing::sleep(cua_driver_core::input_pacing::click_gap());
             let up = CGEvent::new_mouse_event(source.clone(), up_ty, point, btn)
                 .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(up) failed"))?;
             up.set_flags(flags);
@@ -271,7 +271,7 @@ fn click_at_xy_desktop_inner(
             );
             dispatch_mouse_event(PostRoute::Hid, 0, &up);
             if count > 1 {
-                std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
+                crate::timing::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
         }
         Ok(())
@@ -279,7 +279,7 @@ fn click_at_xy_desktop_inner(
 
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
     if let Some(prior) = prior {
         let _ = warp_cursor(prior);
         unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
@@ -303,7 +303,7 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // instant was occasionally dropped (1 of 5 in the VM check). A second
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        crate::timing::sleep(std::time::Duration::from_millis(15));
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -336,7 +336,7 @@ pub fn scroll_wheel_desktop(
 
     crate::security_prompt::refuse_point(prompt, x, y)?;
     move_cursor_desktop(x, y)?;
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
     for _ in 0..ticks.max(1) {
         // AppKit does not reliably consume synthetic LINE-unit events posted
         // through the global HID queue. pynput's proven macOS desktop path uses
@@ -360,7 +360,7 @@ pub fn scroll_wheel_desktop(
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        crate::timing::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
 }
@@ -470,7 +470,7 @@ fn click_at_xy_inner(
             click_group_id,
             post_mode,
         );
-        std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+        crate::timing::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
 
         for pair_index in 0..count {
             let click_state = (pair_index + 1) as i64;
@@ -498,7 +498,7 @@ fn click_at_xy_inner(
             // 28 ms down→up gap: an NSButton's mouseDown enters a modal
             // tracking loop that polls for the matching mouseUp; too tight a
             // gap can race the loop's first poll and the click is dropped.
-            std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+            crate::timing::sleep(cua_driver_core::input_pacing::click_gap());
 
             let up = CGEvent::new_mouse_event(
                 source.clone(),
@@ -522,7 +522,7 @@ fn click_at_xy_inner(
             );
 
             if count > 1 {
-                std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
+                crate::timing::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
         }
         Ok(())
@@ -549,7 +549,7 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
         crate::input::skylight::activate_without_raise_with(pid as libc::pid_t, wid, false);
     // Match Swift's settle interval so AppKit updates its active/key-window
     // routing before the mouseMoved + primer + target stream arrives.
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    crate::timing::sleep(std::time::Duration::from_millis(50));
     activated
 }
 
@@ -795,7 +795,7 @@ pub fn click_at_xy_chromium(
         stamp(&event, &step);
         post(&event, &step);
         if step.delay_after_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(step.delay_after_ms));
+            crate::timing::sleep(std::time::Duration::from_millis(step.delay_after_ms));
         }
     }
 
@@ -1121,7 +1121,7 @@ where
         }
         if step.kind != Dragged {
             if step.delay_after_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(step.delay_after_ms));
+                crate::timing::sleep(std::time::Duration::from_millis(step.delay_after_ms));
             }
             continue;
         }
@@ -1132,7 +1132,7 @@ where
         let mut open = session_open();
         while !open && std::time::Instant::now() < step_end {
             let left = step_end.saturating_duration_since(std::time::Instant::now());
-            std::thread::sleep(left.min(DRAG_SESSION_POLL));
+            crate::timing::sleep(left.min(DRAG_SESSION_POLL));
             open = session_open();
         }
         if open {
@@ -1142,7 +1142,7 @@ where
             let mut ended = false;
             while std::time::Instant::now() < deadline {
                 post(to)?;
-                std::thread::sleep(std::time::Duration::from_millis(DRAG_SESSION_TICK_MS));
+                crate::timing::sleep(std::time::Duration::from_millis(DRAG_SESSION_TICK_MS));
                 if !session_open() {
                     ended = true;
                     break;
@@ -1274,13 +1274,13 @@ where
                 ForegroundDragEventKind::Move => {
                     let _ = warp_cursor(spec.point);
                     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    crate::timing::sleep(std::time::Duration::from_millis(40));
                 }
                 ForegroundDragEventKind::Dragged => {
                     let _ = warp_cursor(spec.point);
                 }
                 ForegroundDragEventKind::Up => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    crate::timing::sleep(std::time::Duration::from_millis(50));
                 }
                 ForegroundDragEventKind::Down => {}
             }
@@ -1303,16 +1303,16 @@ where
 
             match spec.kind {
                 ForegroundDragEventKind::Move => {
-                    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+                    crate::timing::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
                 }
                 ForegroundDragEventKind::Down => {
                     observe(spec.point.x, spec.point.y);
-                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    crate::timing::sleep(std::time::Duration::from_millis(16));
                 }
                 ForegroundDragEventKind::Dragged => {
                     observe(spec.point.x, spec.point.y);
                     if step_delay_ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(step_delay_ms));
+                        crate::timing::sleep(std::time::Duration::from_millis(step_delay_ms));
                     }
                 }
                 ForegroundDragEventKind::Up => {}
@@ -1321,7 +1321,7 @@ where
         Ok(())
     })?;
 
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    crate::timing::sleep(std::time::Duration::from_millis(100));
     Ok(())
 }
 
@@ -1381,7 +1381,7 @@ where
     let _ = warp_cursor(CGPoint::new(from_x, from_y));
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     observe(from_x, from_y);
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
 
     super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         for spec in events {
@@ -1404,15 +1404,15 @@ where
 
             match spec.kind {
                 ForegroundDragEventKind::Move => {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    crate::timing::sleep(std::time::Duration::from_millis(30));
                 }
                 ForegroundDragEventKind::Down => {
-                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    crate::timing::sleep(std::time::Duration::from_millis(16));
                 }
                 ForegroundDragEventKind::Dragged => {
                     observe(spec.point.x, spec.point.y);
                     if step_delay_ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(step_delay_ms));
+                        crate::timing::sleep(std::time::Duration::from_millis(step_delay_ms));
                     }
                 }
                 ForegroundDragEventKind::Up => {}
@@ -1423,7 +1423,7 @@ where
     // The foreground wrapper restores the previous app immediately after this
     // function returns. Let the target's run loop consume the queued HID
     // gesture, including pointer-capture release, before that restore happens.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    crate::timing::sleep(std::time::Duration::from_millis(100));
     Ok(())
 }
 
@@ -1606,7 +1606,7 @@ fn right_click_at_xy_inner(
         click_group_id,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+    crate::timing::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
 
     let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse down failed"))?;
@@ -1622,7 +1622,7 @@ fn right_click_at_xy_inner(
         3,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+    crate::timing::sleep(cua_driver_core::input_pacing::click_gap());
 
     let up = CGEvent::new_mouse_event(source, up_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse up failed"))?;
@@ -1826,7 +1826,7 @@ pub fn scroll_wheel_at_xy(
         ),
         MousePostMode::Both,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+    crate::timing::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
 
     for _ in 0..ticks.max(1) {
         // Fresh source per event, matching the click primitives.
@@ -1868,7 +1868,7 @@ pub fn scroll_wheel_at_xy(
         crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         event.post_to_pid(pid as libc::pid_t);
 
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        crate::timing::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
 }

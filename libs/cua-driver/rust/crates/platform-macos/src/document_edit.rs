@@ -70,8 +70,14 @@ struct CfRange {
     length: isize,
 }
 
-/// Whether `element` sits in a document window (its window has an
-/// `AXDocument` URL).
+/// Whether `element` needs the net-zero key edit after an AX write: it sits
+/// in a document window (its window has an `AXDocument`), and either that
+/// document is a file or the element is a multi-line text area.
+///
+/// A browser window names its page's web address there. Chrome fires
+/// `input` and `change` itself when an AX write sets a single-line field,
+/// so those get no keys. A text area may be a contenteditable editor that
+/// only takes the write through key events, so it keeps the edit.
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
@@ -81,7 +87,21 @@ unsafe fn in_document_window(element: AXUIElementRef) -> bool {
     };
     let document = copy_string_attr(window, "AXDocument");
     core_foundation::base::CFRelease(window as _);
-    document.is_some_and(|url| !url.is_empty())
+    let role = copy_string_attr(element, "AXRole");
+    document.is_some_and(|url| needs_key_edit(&url, role.as_deref()))
+}
+
+/// [`in_document_window`]'s rule for a window document `url` and element
+/// `role`.
+fn needs_key_edit(url: &str, role: Option<&str>) -> bool {
+    !url.trim().is_empty() && (names_a_file(url) || role == Some("AXTextArea"))
+}
+
+/// Whether an `AXDocument` value is a file URL.
+fn names_a_file(url: &str) -> bool {
+    url.trim()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -145,7 +165,7 @@ pub unsafe fn ensure_marked_after_ax_write(
     if !crate::input::skylight::activate_without_raise_with(pid, own, false) {
         return DocumentEdited::NotMarked;
     }
-    std::thread::sleep(Duration::from_millis(120));
+    crate::timing::sleep(Duration::from_millis(120));
     let sent = send_net_zero_edit(pid, element, caret_to_end);
     if let Some(previous) = previous {
         crate::input::skylight::activate_without_raise_with(pid, previous, false);
@@ -188,7 +208,7 @@ unsafe fn send_net_zero_edit(
         return DocumentEdited::NotMarked;
     }
     // Let the two keys land, then check they cancelled out.
-    std::thread::sleep(Duration::from_millis(150));
+    crate::timing::sleep(Duration::from_millis(150));
     if copy_string_attr(element, "AXValue") == before {
         DocumentEdited::Marked
     } else {
@@ -230,7 +250,28 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
 
 #[cfg(test)]
 mod tests {
-    use super::DocumentEdited;
+    use super::{names_a_file, needs_key_edit, DocumentEdited};
+
+    #[test]
+    fn only_a_file_is_a_document_to_mark_edited() {
+        assert!(names_a_file("file:///Users/me/Notes.rtf"));
+        assert!(names_a_file("FILE:///tmp/a.txt"));
+        assert!(!names_a_file("https://example.com/billing"));
+        assert!(!names_a_file("http://localhost:8080/"));
+        assert!(!names_a_file(""));
+        assert!(!names_a_file("fil"));
+    }
+
+    #[test]
+    fn a_web_page_keeps_the_key_edit_only_for_text_areas() {
+        let page = "https://mail.example.com/compose";
+        assert!(!needs_key_edit(page, Some("AXTextField")));
+        assert!(!needs_key_edit(page, Some("AXComboBox")));
+        assert!(needs_key_edit(page, Some("AXTextArea")));
+        assert!(needs_key_edit("file:///tmp/Notes.rtf", Some("AXTextArea")));
+        assert!(needs_key_edit("file:///tmp/Notes.rtf", Some("AXTextField")));
+        assert!(!needs_key_edit("", Some("AXTextArea")));
+    }
 
     #[test]
     fn only_a_document_left_unedited_gets_a_warning() {

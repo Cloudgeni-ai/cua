@@ -119,6 +119,11 @@ mod browser_standard_user;
 #[cfg(target_os = "windows")]
 pub mod standard_user_launch;
 
+// The account's default environment for launched apps when the Driver was
+// started with a cleared environment; the block parser is pure and its tests
+// run on any host.
+pub mod user_environment;
+
 #[cfg(target_os = "windows")]
 mod browser_consent_ui;
 #[cfg(target_os = "windows")]

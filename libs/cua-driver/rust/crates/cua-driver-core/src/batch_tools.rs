@@ -138,7 +138,14 @@ pub const MAX_EXPECTS: usize = 4;
 /// client call timeouts.
 pub const MAX_BATCH_MS: u64 = 60_000;
 /// Fields a step object may carry besides one action.
-const STEP_KEYS: &[&str] = &["tool", "args", "wait_for", "expect", "timeout_ms"];
+const STEP_KEYS: &[&str] = &[
+    "tool",
+    "args",
+    "wait_for",
+    "expect",
+    "timeout_ms",
+    "toggle_to",
+];
 const OBSERVE_TOOL: &str = "get_window_state";
 /// Batch-level fields that name the window every step inherits.
 const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
@@ -179,7 +186,8 @@ impl Tool for RunStepsTool {
                 invalidate later element targets, so put element-targeted actions before the \
                 actions that reshuffle the window, or target later steps by role/name. A token \
                 that went stale is retried once on the element with the same role and label, if \
-                exactly one matches.\n\n\
+                exactly one matches, and a refused token click on a menu-bar item runs as invoke_menu \
+                (`refind_stale:false` turns both off and stops the batch at that step instead).\n\n\
                 Returns per-step status (`ok` or the error message) and, when `observe` is \
                 given, ONE bounded get_window_state read after the last executed step (after a \
                 failure caused by a dialog holding focus, that dialog is read, even without \
@@ -235,7 +243,8 @@ impl Tool for RunStepsTool {
                                 "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
                                 "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
                                 "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
-                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
+                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." },
+                                "toggle_to": { "type": "boolean", "description": "On a click that names a checkbox or switch by role/name: the checked state wanted. The click runs only when the element is not in that state already, and the state is checked after it." }
                             },
                             "additionalProperties": true
                         }
@@ -270,6 +279,10 @@ impl Tool for RunStepsTool {
                     "foreground_fallback": {
                         "type": "boolean",
                         "description": "When a step is refused because its target ignores background input (Electron, LibreOffice and other toolkits), retry it once with delivery_mode:\"foreground\": the window is activated and the pointer may move. Default false."
+                    },
+                    "refind_stale": {
+                        "type": "boolean",
+                        "description": "When a step's element token went stale, retry it once on the element with the same role and label if exactly one matches, and run a refused token click on a menu-bar item as invoke_menu. false turns both off and stops the batch at that step with the stale-token error. Default true."
                     },
                     "observe": {
                         "type": "object",
@@ -319,6 +332,10 @@ struct Step {
     action: Option<Action>,
     wait_for: Option<Check>,
     expect: Vec<Check>,
+    /// The checked state a click on a named checkbox or switch is for: the
+    /// click runs only when the element is not in it already, and the state
+    /// is checked after it.
+    toggle_to: Option<bool>,
     /// A read-only tool placed between actions. It cannot change what later
     /// steps do, so it is skipped (with a note) instead of failing the batch.
     skipped_read: Option<&'static str>,
@@ -345,6 +362,8 @@ struct Plan {
     default_window: WindowSpec,
     /// Retry a step refused for background delivery once in the foreground.
     foreground_fallback: bool,
+    /// Retry a step whose element token went stale on the same role and label.
+    refind_stale: bool,
     session: Option<String>,
 }
 
@@ -468,6 +487,11 @@ impl Plan {
                 ))
             }
         };
+        let refind_stale = match object.get("refind_stale") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(PlanError::batch("`refind_stale` must be true or false")),
+        };
 
         // Reads the batch ends with are what `observe` is for: a trailing
         // get_window_state (or screenshot) becomes the observation, merged
@@ -534,6 +558,7 @@ impl Plan {
                     action: None,
                     wait_for: None,
                     expect: Vec::new(),
+                    toggle_to: None,
                     skipped_read: Some(tool),
                 });
                 continue;
@@ -612,6 +637,7 @@ impl Plan {
             tail_reads,
             default_window,
             foreground_fallback,
+            refind_stale,
             session,
         })
     }
@@ -677,10 +703,13 @@ impl Plan {
             } else {
                 // Every step but the last is followed by another, so it does
                 // not hold up the batch for the cursor glide or the full
-                // window-change report. The last step keeps them: it reports
-                // what the batch left open.
+                // window-change report. The last step keeps the full report:
+                // it says what the batch left open. A batch of one step is
+                // paced as a direct call.
                 let pacing = if index + 1 < total {
                     crate::step_pacing::StepPacing::Batched
+                } else if total > 1 {
+                    crate::step_pacing::StepPacing::Last
                 } else {
                     crate::step_pacing::StepPacing::Single
                 };
@@ -694,6 +723,7 @@ impl Plan {
                         &mut context,
                         &mut last_window,
                         self.foreground_fallback,
+                        self.refind_stale,
                     ),
                 )
                 .await
@@ -833,6 +863,7 @@ impl Plan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_step(
     registry: &ToolRegistry,
     locator: &Locator<'_>,
@@ -841,6 +872,7 @@ async fn run_step(
     context: &mut WindowSpec,
     last_window: &mut Option<Window>,
     foreground_fallback: bool,
+    refind_stale: bool,
 ) -> StepOutcome {
     let label = step.label();
     let step_has_no_action = step.action.is_none();
@@ -861,9 +893,17 @@ async fn run_step(
         };
     }
 
+    // The element a wait held on as a stand-in, after the window settled:
+    // the step's lookup of the same element then uses it at once.
+    let mut settled_stand_in: Option<ElementSpec> = None;
+    // The check a wait held on, whose read the step's own lookup may reuse.
+    let mut held: Option<locate::Checked> = None;
     if let Some(check) = &step.wait_for {
         match locator.check(check, context).await {
             Ok(checked) => {
+                if checked.role_note.is_some() {
+                    settled_stand_in = Some(check.element.clone());
+                }
                 if !check.window.is_empty() {
                     *context = check.window.clone();
                 }
@@ -874,11 +914,18 @@ async fn run_step(
                     "ok": true,
                     "waited_ms": checked.waited.as_millis() as u64,
                 });
+                if let Some(note) = &checked.role_note {
+                    report["wait_for"]["role_note"] = json!(note);
+                    notes.push(note.clone());
+                }
                 notes.push(format!(
                     "waited {} ms for {}",
                     checked.waited.as_millis(),
                     check.describe()
                 ));
+                if !check.gone {
+                    held = Some(checked);
+                }
             }
             Err(miss) => {
                 if let Some(window) = &miss.window {
@@ -896,6 +943,12 @@ async fn run_step(
         }
     }
 
+    // A toggle already in the state asked for is left as it is.
+    let mut already_toggled = false;
+    let mut toggle_check: Option<Check> = None;
+    // The window and element a step named by role and name, so a press
+    // refused because the page re-rendered under it finds them again.
+    let mut named: Option<(WindowSpec, ElementSpec)> = None;
     if let Some(action) = step.action {
         let Action {
             tool,
@@ -907,8 +960,16 @@ async fn run_step(
         if !window.is_empty() {
             *context = window.clone();
         }
+        // A desktop-scoped step (a drag or click in get_desktop_state
+        // coordinates, keys to the frontmost app) names no window on purpose:
+        // the window earlier steps used would turn it into a window-scoped
+        // one at the wrong coordinates.
         let window_spec = if window.is_empty() {
-            context.clone()
+            if desktop_scoped(&args) {
+                WindowSpec::default()
+            } else {
+                context.clone()
+            }
         } else {
             window
         };
@@ -917,7 +978,32 @@ async fn run_step(
                 action: Some(tool),
                 ..element
             };
-            match locator.find(&window_spec, &element, find_timeout).await {
+            named = Some((window_spec.clone(), element.clone()));
+            let settled = settled_stand_in.as_ref().is_some_and(|held| {
+                ElementSpec {
+                    action: None,
+                    nth: None,
+                    ..held.clone()
+                } == ElementSpec {
+                    action: None,
+                    nth: None,
+                    ..element.clone()
+                }
+            });
+            // The wait just read the window and saw this element: pick it
+            // from that read rather than reading the window again.
+            let reused = held
+                .take()
+                .and_then(|checked| locate::pick_from_check(&checked, &window_spec, &element));
+            let found = match reused {
+                Some(found) => Ok(found),
+                None => {
+                    locator
+                        .find_settled(&window_spec, &element, find_timeout, settled)
+                        .await
+                }
+            };
+            match found {
                 Ok(found) => {
                     let object = args.as_object_mut().expect("object");
                     object.insert("pid".into(), json!(found.window.pid));
@@ -930,11 +1016,95 @@ async fn run_step(
                         "window": found.window.to_json(),
                         "element": found.describe(),
                     });
+                    if let Some(note) = &found.role_note {
+                        report["target"]["role_note"] = json!(note);
+                        notes.push(note.clone());
+                    }
+                    if let Some(stand_in) = found.stand_in() {
+                        report["target"]["stand_in"] = stand_in;
+                    }
                     notes.push(format!(
                         "on {} in {}",
                         found.describe(),
                         found.window.describe()
                     ));
+                    if let Some(wanted) = step.toggle_to {
+                        match locate::toggle_state(&found.element) {
+                            None => {
+                                let message = format!(
+                                    "toggle_to needs a checkbox or switch whose checked state \
+                                     can be read; {} has none",
+                                    found.describe()
+                                );
+                                *last_window = Some(found.window);
+                                return failure(
+                                    index,
+                                    label,
+                                    Phase::Find,
+                                    "not_a_toggle",
+                                    message,
+                                    report,
+                                );
+                            }
+                            Some(state)
+                                if state
+                                    == if wanted {
+                                        locate::Toggle::Checked
+                                    } else {
+                                        locate::Toggle::NotChecked
+                                    } =>
+                            {
+                                already_toggled = true
+                            }
+                            Some(state) => {
+                                if state == locate::Toggle::Mixed {
+                                    notes.push("it read mixed, so it was pressed".to_owned());
+                                }
+                                // The check after the press reads the element
+                                // found, not another one the name also fits
+                                // ("Email reminders" for "Reminders").
+                                let label = found
+                                    .element
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .filter(|label| !label.trim().is_empty());
+                                let pinned = match label {
+                                    Some(label) => ElementSpec {
+                                        name: Some(label.to_owned()),
+                                        exact: true,
+                                        text: None,
+                                        // An nth counts among what the step named: kept only when that
+                                        // was this exact label already.
+                                        nth: if element.exact
+                                            && element.name.as_deref() == Some(label)
+                                        {
+                                            element.nth
+                                        } else {
+                                            None
+                                        },
+                                        ..element.clone()
+                                    },
+                                    None => element.clone(),
+                                };
+                                toggle_check = Some(Check {
+                                    window: WindowSpec {
+                                        pid: Some(found.window.pid),
+                                        window_id: Some(found.window.window_id),
+                                        ..Default::default()
+                                    },
+                                    element: pinned,
+                                    gone: false,
+                                    value: None,
+                                    value_contains: None,
+                                    enabled: None,
+                                    selected: Some(wanted),
+                                    timeout: Duration::from_millis(
+                                        locate::DEFAULT_EXPECT_TIMEOUT_MS,
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     *last_window = Some(found.window);
                 }
                 Err(miss) => {
@@ -985,102 +1155,208 @@ async fn run_step(
             *last_window = Some(window);
         }
 
-        let delivery = DeliveryMode::from_args(&args);
-        let mut result = registry.invoke(tool, args.clone()).await;
-        let mut attempt = StepAttempt::Original;
-        if result.is_error == Some(true) && tool == "click" {
-            if let Some((menu_args, note)) = menu_bar_route(&args, &result) {
-                report["refound"] = json!(note);
-                result = registry.invoke("invoke_menu", menu_args.clone()).await;
-                attempt = StepAttempt::MenuRoute {
-                    args: menu_args,
-                    note,
-                };
+        if already_toggled {
+            let state = if step.toggle_to == Some(true) {
+                "checked"
+            } else {
+                "not checked"
+            };
+            report["toggle"] = json!("already");
+            notes.insert(0, format!("already {state}, so it was not pressed"));
+        } else {
+            let delivery = DeliveryMode::from_args(&args);
+            let mut result = registry.invoke(tool, args.clone()).await;
+            let mut attempt = StepAttempt::Original;
+            // A step that named its element by role and name looked it up just
+            // now; when the page re-rendered before the press landed, the same
+            // description finds the element meant, once. This holds whatever
+            // `refind_stale` says, which is about tokens from an older snapshot.
+            if result.is_error == Some(true) && stale_element(&result) {
+                if let Some((named_window, named_element)) = &named {
+                    if let Ok(found) = locator
+                        .find_settled(named_window, named_element, find_timeout, false)
+                        .await
+                    {
+                        let note = format!(
+                            "the page changed before the press, so {} was found again",
+                            found.describe()
+                        );
+                        report["refound"] = json!(note);
+                        // The step reports, and checks after the press, the
+                        // element found again.
+                        report["target"] = json!({
+                            "window": found.window.to_json(),
+                            "element": found.describe(),
+                        });
+                        if let Some(role_note) = &found.role_note {
+                            report["target"]["role_note"] = json!(role_note);
+                        }
+                        if let Some(stand_in) = found.stand_in() {
+                            report["target"]["stand_in"] = stand_in;
+                        }
+                        if let Some(check) = toggle_check.as_mut() {
+                            check.window = WindowSpec {
+                                pid: Some(found.window.pid),
+                                window_id: Some(found.window.window_id),
+                                ..Default::default()
+                            };
+                        }
+                        let already = step.toggle_to.is_some_and(|wanted| {
+                            locate::toggle_state(&found.element)
+                                == Some(if wanted {
+                                    locate::Toggle::Checked
+                                } else {
+                                    locate::Toggle::NotChecked
+                                })
+                        });
+                        *last_window = Some(found.window.clone());
+                        if already {
+                            report["toggle"] = json!("already");
+                            toggle_check = None;
+                            result = ToolResult::text(
+                                "it already reads as asked, so it was not pressed",
+                            );
+                            attempt = StepAttempt::Refound {
+                                args: args.clone(),
+                                note,
+                            };
+                        } else {
+                            let mut retry = args.clone();
+                            let object = retry.as_object_mut().expect("object");
+                            object.insert("pid".into(), json!(found.window.pid));
+                            object.insert("window_id".into(), json!(found.window.window_id));
+                            object.insert(
+                                "element_token".into(),
+                                json!(found.token().unwrap_or_default()),
+                            );
+                            result = registry.invoke(tool, retry.clone()).await;
+                            attempt = StepAttempt::Refound { args: retry, note };
+                        }
+                    }
+                }
             }
-        }
-        if result.is_error == Some(true) && matches!(attempt, StepAttempt::Original) {
-            if let Some((retry, note)) = refind_stale_target(locator, &args, &result).await {
-                report["refound"] = json!(note);
-                result = registry.invoke(tool, retry.clone()).await;
-                attempt = StepAttempt::Refound { args: retry, note };
+            // Both fallbacks act on what an older snapshot said the token was;
+            // `refind_stale:false` keeps the step to the exact element it named.
+            if result.is_error == Some(true)
+                && matches!(attempt, StepAttempt::Original)
+                && tool == "click"
+                && refind_stale
+            {
+                if let Some((menu_args, note)) = menu_bar_route(&args, &result) {
+                    report["refound"] = json!(note);
+                    result = registry.invoke("invoke_menu", menu_args.clone()).await;
+                    attempt = StepAttempt::MenuRoute {
+                        args: menu_args,
+                        note,
+                    };
+                }
             }
-        }
-        let attempt_tool = attempt.tool(tool);
-        let wants_foreground = result.is_error == Some(true)
-            && wants_foreground(&result)
-            && delivery.allows_escalation()
-            && accepts(registry, attempt_tool, "delivery_mode");
-        let mut foreground_hint = None;
-        let mut fell_back = false;
-        if wants_foreground && foreground_fallback {
-            // Re-send what the step last sent: the re-found token or the
-            // menu route, not the original arguments.
-            let mut retry = attempt.current_args(&args).clone();
-            retry["delivery_mode"] = json!("foreground");
-            result = registry.invoke(attempt_tool, retry).await;
-            report["delivery_fallback"] = json!("foreground");
-            fell_back = true;
-        } else if wants_foreground {
-            foreground_hint = Some(format!(
+            if result.is_error == Some(true)
+                && matches!(attempt, StepAttempt::Original)
+                && refind_stale
+            {
+                if let Some((retry, note)) = refind_stale_target(locator, &args, &result).await {
+                    report["refound"] = json!(note);
+                    result = registry.invoke(tool, retry.clone()).await;
+                    attempt = StepAttempt::Refound { args: retry, note };
+                }
+            }
+            let attempt_tool = attempt.tool(tool);
+            let wants_foreground = result.is_error == Some(true)
+                && wants_foreground(&result)
+                && delivery.allows_escalation()
+                && accepts(registry, attempt_tool, "delivery_mode");
+            let mut foreground_hint = None;
+            let mut fell_back = false;
+            if wants_foreground && foreground_fallback {
+                // Re-send what the step last sent: the re-found token or the
+                // menu route, not the original arguments.
+                let mut retry = attempt.current_args(&args).clone();
+                retry["delivery_mode"] = json!("foreground");
+                result = registry.invoke(attempt_tool, retry).await;
+                report["delivery_fallback"] = json!("foreground");
+                fell_back = true;
+            } else if wants_foreground {
+                foreground_hint = Some(format!(
                 " To run it, send the batch again from step {} with \"delivery_mode\":\"foreground\" \
                  on this step, or set \"foreground_fallback\":true on run_steps (the window is \
                  activated and the pointer may move).",
                 index + 1
             ));
-        }
-        let ok = result.is_error != Some(true);
-        let mut message = bounded_message(&result);
-        if let (false, Some(hint)) = (ok, &foreground_hint) {
-            message.push_str(hint);
-        }
-        if fell_back {
-            if ok {
-                notes.push(
-                    "background delivery was refused, so it ran in the foreground".to_owned(),
-                );
-            } else {
-                message = format!(
-                    "background delivery was refused, and the foreground retry failed: {message}"
-                );
             }
-        }
-        if let Some(note) = attempt.note() {
-            if ok {
-                notes.push(note.to_owned());
-            } else {
-                message = format!("{note}, but: {message}");
+            let ok = result.is_error != Some(true);
+            let mut message = bounded_message(&result);
+            if let (false, Some(hint)) = (ok, &foreground_hint) {
+                message.push_str(hint);
             }
-        }
-        report["ok"] = json!(ok);
-        report["message"] = json!(message);
-        if !ok {
-            if let Some(code) = result
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.get("code"))
-                .and_then(Value::as_str)
-            {
-                report["code"] = Value::String(code.to_owned());
-            }
-            // The step's own recovery hint and next call, so a failed batch
-            // says what to do next without a second tool call.
-            for key in ["hint", "next_call"] {
-                if let Some(value) = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.get(key))
-                {
-                    report[key] = value.clone();
+            if fell_back {
+                if ok {
+                    notes.push(
+                        "background delivery was refused, so it ran in the foreground".to_owned(),
+                    );
+                } else {
+                    message = format!(
+                        "background delivery was refused, and the foreground retry failed: {message}"
+                    );
                 }
             }
-            return StepOutcome {
-                line: format!("{}. {label} ERROR (action): {message}", index + 1),
-                report: with_phase(report, Phase::Action),
-                ok: false,
-            };
-        }
-        if !message.is_empty() {
-            notes.insert(0, message);
+            if let Some(note) = attempt.note() {
+                if ok {
+                    notes.push(note.to_owned());
+                } else {
+                    message = format!("{note}, but: {message}");
+                }
+            }
+            report["ok"] = json!(ok);
+            report["message"] = json!(message);
+            // What the step's tool could confirm about its effect ("confirmed",
+            // "unverifiable", ...), so a caller can tell input that was only
+            // sent from input the app was seen to take.
+            if let Some(effect) = result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.get("effect"))
+                .and_then(Value::as_str)
+                .filter(|_| ok)
+            {
+                report["effect"] = json!(effect);
+            }
+            // The step's message keeps only the first line of the tool's text.
+            // The windows the action opened are reported further down; keep that
+            // report, so a caller can tell which window a step left in front.
+            let changes = window_changes(&result);
+            if ok && !changes.is_empty() {
+                report["window_changes"] = json!(changes);
+            }
+            if !ok {
+                if let Some(code) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|value| value.get("code"))
+                    .and_then(Value::as_str)
+                {
+                    report["code"] = Value::String(code.to_owned());
+                }
+                // The step's own recovery hint and next call, so a failed batch
+                // says what to do next without a second tool call.
+                for key in ["hint", "next_call"] {
+                    if let Some(value) = result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|value| value.get(key))
+                    {
+                        report[key] = value.clone();
+                    }
+                }
+                return StepOutcome {
+                    line: format!("{}. {label} ERROR (action): {message}", index + 1),
+                    report: with_phase(report, Phase::Action),
+                    ok: false,
+                };
+            }
+            if !message.is_empty() {
+                notes.insert(0, message);
+            }
         }
     }
 
@@ -1093,6 +1369,31 @@ async fn run_step(
         })
         .filter(|_| context.is_empty())
         .unwrap_or_else(|| context.clone());
+    if let Some(check) = &toggle_check {
+        match locator.check(check, &fallback).await {
+            Ok(_) => {
+                report["toggle"] = json!("pressed");
+            }
+            Err(miss) => {
+                if let Some(window) = &miss.window {
+                    *last_window = Some(window.clone());
+                }
+                let state = if step.toggle_to == Some(true) {
+                    "checked"
+                } else {
+                    "not checked"
+                };
+                return failure(
+                    index,
+                    label,
+                    Phase::Expect,
+                    miss.code,
+                    format!("it was pressed but does not read {state}: {}", miss.message),
+                    report,
+                );
+            }
+        }
+    }
     let mut checked = Vec::new();
     for (nth, check) in step.expect.iter().enumerate() {
         match locator.check(check, &fallback).await {
@@ -1105,12 +1406,17 @@ async fn run_step(
                 if !check.window.is_empty() && step_has_no_action {
                     *context = check.window.clone();
                 }
-                checked.push(json!({
+                let mut held = json!({
                     "ok": true,
                     "check": check.describe(),
                     "observed": outcome.observed,
                     "waited_ms": outcome.waited.as_millis() as u64,
-                }));
+                });
+                if let Some(note) = &outcome.role_note {
+                    held["role_note"] = json!(note);
+                    notes.push(note.clone());
+                }
+                checked.push(held);
             }
             Err(miss) => {
                 if let Some(window) = &miss.window {
@@ -1182,6 +1488,11 @@ fn failure(
 fn with_phase(mut report: Value, phase: Phase) -> Value {
     report["phase"] = json!(phase.as_str());
     report
+}
+
+/// Whether a step's own arguments ask for desktop scope.
+fn desktop_scoped(args: &Value) -> bool {
+    args.get("scope").and_then(Value::as_str) == Some("desktop")
 }
 
 /// A step with a window by name, or one that relies on an inherited window
@@ -1769,10 +2080,31 @@ fn parse_step(
             inherits_window,
         )?),
     };
+    let toggle_to = match object.get("toggle_to") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(state)) => Some(*state),
+        Some(_) => {
+            return Err(PlanError::step(
+                index,
+                "`toggle_to` must be true (checked) or false (not checked)",
+            ))
+        }
+    };
+    if toggle_to.is_some()
+        && !action
+            .as_ref()
+            .is_some_and(|action| action.tool == "click" && !action.element.is_empty())
+    {
+        return Err(PlanError::step(
+            index,
+            "`toggle_to` goes on a click that names its checkbox or switch by role and name",
+        ));
+    }
     Ok(Step {
         action,
         wait_for,
         expect,
+        toggle_to,
         skipped_read: None,
     })
 }
@@ -2070,6 +2402,32 @@ fn bounded_message(result: &ToolResult) -> String {
     }
     message
 }
+
+/// The window-change report lines of an action result ("🪟 Action opened new
+/// window(s): …"), each bounded like a step message.
+fn window_changes(result: &ToolResult) -> Vec<String> {
+    result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with(WINDOW_CHANGE_MARKER))
+        .map(|line| {
+            let mut bounded: String = line.chars().take(MESSAGE_LIMIT).collect();
+            if line.chars().count() > MESSAGE_LIMIT {
+                bounded.push_str("...");
+            }
+            bounded
+        })
+        .collect()
+}
+
+/// How platform adapters start a window-change report line.
+const WINDOW_CHANGE_MARKER: &str = "🪟 ";
 
 #[cfg(test)]
 mod tests;
