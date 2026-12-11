@@ -146,7 +146,7 @@ fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
         if std::time::Instant::now() >= deadline {
             anyhow::bail!("requested hotkey element did not become focused");
         }
-        std::thread::sleep(HOTKEY_FOCUS_POLL_INTERVAL);
+        crate::timing::sleep(HOTKEY_FOCUS_POLL_INTERVAL);
     }
 }
 
@@ -351,6 +351,10 @@ impl Tool for HotkeyTool {
         // item in the background instead (verified for Save), or refuse when
         // macOS keeps it disabled. No key events are sent on this route.
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
+        // The combo's menu item when macOS keeps it disabled while the app is
+        // in the background. The keys are still sent (a view of the window
+        // can handle them), but they cannot run that menu command.
+        let mut disabled_menu_item: Option<String> = None;
         if !fg {
             if let (Some(wid), Some(combo)) = (
                 window_id,
@@ -434,7 +438,7 @@ impl Tool for HotkeyTool {
                     let menu_result = super::invoke_menu::run_in_background(
                         pid,
                         wid,
-                        item.path,
+                        item.path.clone(),
                         super::invoke_menu::MenuRequest::KeyEquivalent(key_display.clone()),
                     )
                     .await;
@@ -443,6 +447,7 @@ impl Tool for HotkeyTool {
                     if !menu_allows_key_fallback(&menu_result) {
                         return menu_result;
                     }
+                    disabled_menu_item = Some(item.path.join(" > "));
                 }
             }
         }
@@ -680,6 +685,14 @@ impl Tool for HotkeyTool {
                 } else {
                     ""
                 };
+                if let Some(item) = disabled_menu_item {
+                    return disabled_menu_shortcut_result(
+                        &key_display,
+                        pid,
+                        &item,
+                        &changes.result_suffix(),
+                    );
+                }
                 let chromium_embedder = !fg
                     && tokio::task::spawn_blocking(move || {
                         super::type_text::is_chromium_embedder(pid)
@@ -729,6 +742,30 @@ fn delivered_structured(foreground: bool, chromium_embedder: bool) -> Value {
     structured
 }
 
+/// Keys sent for a shortcut whose menu item macOS keeps disabled while the
+/// app is in the background. Background key events never run a menu key
+/// equivalent, so a background `cmd+w` to Terminal (whose Close Window is
+/// disabled behind another app) closed nothing and used to read as pressed.
+fn disabled_menu_shortcut_result(
+    key_display: &str,
+    pid: i32,
+    item: &str,
+    window_changes: &str,
+) -> ToolResult {
+    ToolResult::text(format!(
+        "Sent {key_display} to pid {pid}, but its menu item {item} is disabled while the app \
+         is in the background, and keys sent in the background cannot run a menu command, so \
+         it most likely did nothing. Use a control in the window, or another enabled menu \
+         item.{window_changes}"
+    ))
+    .with_structured(serde_json::json!({
+        "path": "key_events",
+        "verified": false,
+        "effect": "suspected_noop",
+        "code": "menu_item_disabled_in_background",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +801,28 @@ mod tests {
         }
         assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
         assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
+    }
+
+    #[test]
+    fn keys_sent_for_a_disabled_menu_shortcut_report_a_likely_no_op() {
+        let result = disabled_menu_shortcut_result(
+            "cmd+w",
+            42,
+            "Shell > Close Window",
+            "\n\n🪟 It opened new window(s): x.",
+        );
+        assert_ne!(result.is_error, Some(true), "the keys were sent");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["effect"], "suspected_noop");
+        assert_eq!(structured["code"], "menu_item_disabled_in_background");
+        let text = format!("{:?}", result.content);
+        assert!(
+            text.contains("Shell > Close Window is disabled while the app is in the background")
+        );
+        assert!(
+            text.contains("another enabled menu item.\\n\\n🪟 It opened"),
+            "{text}"
+        );
     }
 
     #[test]

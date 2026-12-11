@@ -247,7 +247,7 @@ pub fn ensure_ax_action_enabled_after_activation(
         if enabled != Some(false) || std::time::Instant::now() >= deadline {
             return ensure_ax_enabled(enabled, action);
         }
-        std::thread::sleep(ACTIVATION_ENABLE_POLL);
+        crate::timing::sleep(ACTIVATION_ENABLE_POLL);
     }
 }
 
@@ -340,6 +340,26 @@ pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
         || unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
 }
 
+/// How long a focus write may take to show in the read-back.
+const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether `element_ptr` holds keyboard focus after a focus write, given the
+/// app a moment to apply it. Chrome moves the focus to a web control
+/// asynchronously: a number field reads `AXFocused = false` straight after
+/// the write took, and true a few milliseconds later.
+pub fn focus_settled(pid: i32, element_ptr: usize) -> bool {
+    let deadline = std::time::Instant::now() + FOCUS_SETTLE;
+    loop {
+        if element_has_keyboard_focus(pid, element_ptr) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        crate::timing::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("the addressed element did not acquire keyboard focus; no key was dispatched")]
 pub struct KeyFocusUnconfirmed;
@@ -363,7 +383,7 @@ pub fn with_confirmed_key_focus<T>(
             if std::time::Instant::now() >= deadline {
                 return Err(KeyFocusUnconfirmed.into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            crate::timing::sleep(std::time::Duration::from_millis(10));
         }
     }
     dispatch()

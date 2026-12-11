@@ -89,7 +89,7 @@ impl PageProbe {
             self.before,
             || unsafe { read_window(self.pid, window) },
             || SETTLE.saturating_sub(pressed_at.elapsed()),
-            std::thread::sleep,
+            crate::timing::sleep,
         )
     }
 }

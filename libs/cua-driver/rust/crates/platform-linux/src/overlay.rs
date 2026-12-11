@@ -372,6 +372,14 @@ pub fn init(cfg: CursorConfig) {
         |event: cua_driver_core::cursor_events::CursorEvent| {
             use cua_driver_core::cursor_events::{CursorEvent, CursorEventPhase};
             let (session, cmd) = match event {
+                CursorEvent::SetSessionIdentity {
+                    session,
+                    label,
+                    avatar_png,
+                } => (
+                    session,
+                    OverlayCommand::SetSessionIdentity { label, avatar_png },
+                ),
                 CursorEvent::SetSessionLabel { session, label } => {
                     (session, OverlayCommand::SetSessionLabel(label))
                 }
@@ -573,6 +581,9 @@ static SHELL_HELPER_POSES: Mutex<Option<ShellHelperPoses>> = Mutex::new(None);
 #[derive(Default)]
 struct ShellHelperLabels {
     labels: HashMap<CursorKey, (Option<String>, bool)>,
+    /// A session's caller-supplied display name and avatar, which win over
+    /// its routing label.
+    identities: HashMap<CursorKey, (Option<String>, Option<String>)>,
     /// The session whose label the helper paints now.
     painted: Option<CursorKey>,
 }
@@ -586,6 +597,7 @@ impl ShellHelperLabels {
             OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }) => (key, cmd),
             OverlayMsg::Remove(key) => {
                 self.labels.remove(key);
+                self.identities.remove(key);
                 if self.painted.as_ref() == Some(key) {
                     self.painted = None;
                 }
@@ -603,6 +615,17 @@ impl ShellHelperLabels {
                 self.labels.entry(key.clone()).or_insert((None, true)).1 = *show;
                 true
             }
+            OverlayCommand::SetSessionIdentity { label, avatar_png } => {
+                let avatar = avatar_png
+                    .as_deref()
+                    .filter(|png| cursor_overlay::avatar::decode_avatar(png).is_some())
+                    .map(str::to_owned);
+                self.identities.insert(
+                    key.clone(),
+                    (cursor_overlay::sanitize_session_label(label), avatar),
+                );
+                true
+            }
             _ => false,
         }
     }
@@ -616,7 +639,23 @@ impl ShellHelperLabels {
         }
         self.painted = Some(key.to_owned());
         let (label, show) = self.labels.get(key).cloned().unwrap_or((None, true));
+        let label = self
+            .identities
+            .get(key)
+            .and_then(|(name, _)| name.clone())
+            .or(label);
         Some(label.filter(|_| show && verbose).unwrap_or_default())
+    }
+
+    /// The avatar the helper paints beside `key`'s name: only while that
+    /// name shows.
+    fn avatar(&self, key: &str, verbose: bool) -> String {
+        let show = self.labels.get(key).is_none_or(|(_, show)| *show);
+        self.identities
+            .get(key)
+            .and_then(|(_, avatar)| avatar.clone())
+            .filter(|_| show && verbose)
+            .unwrap_or_default()
     }
 }
 
@@ -743,13 +782,19 @@ fn dispatch_wayland_overlay_message(msg: &OverlayMsg) -> bool {
                 // minimal badge never shows the name there.
                 let verbose =
                     cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
-                let label = SHELL_HELPER_LABELS
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Default::default)
-                    .paint(&command.key, label_changed, verbose);
-                if let Some(label) = label {
-                    crate::wayland::shell_helper::set_session_label(&label);
+                let painted = {
+                    let mut labels = SHELL_HELPER_LABELS.lock().unwrap();
+                    let labels = labels.get_or_insert_with(Default::default);
+                    labels
+                        .paint(&command.key, label_changed, verbose)
+                        .map(|label| (label, labels.avatar(&command.key, verbose)))
+                };
+                if let Some((label, avatar)) = painted {
+                    crate::wayland::shell_helper::set_session_identity(
+                        &command.key,
+                        &label,
+                        &avatar,
+                    );
                 }
             }
             poses

@@ -57,6 +57,9 @@ pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
 /// `SetCursorLook(json)` / `PlayCursorPath(json)`: the helper plays the
 /// shared planner's poses (float, rotation) and paints the shared halo.
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
+/// `SetSessionIdentity(key, label, avatar, authoritative)`: a per-cursor
+/// display name and inline PNG avatar on the badge.
+pub const SESSION_IDENTITY_API_VERSION: u32 = 13;
 
 #[derive(Debug, Clone)]
 struct ShellWindow {
@@ -835,6 +838,28 @@ pub fn set_session_label(label: &str) {
     );
 }
 
+/// The name (and inline PNG avatar) the helper paints on its one cursor
+/// badge, for the session `key` that drives it now. Helper v13 paints the
+/// avatar; older helpers paint the name only. The helper never receives an
+/// avatar URL.
+pub fn set_session_identity(key: &str, label: &str, avatar_png: &str) {
+    let deadline = operation_deadline(CALL_CAP);
+    if shell_owner_with_min_version(Some(SESSION_IDENTITY_API_VERSION), deadline).is_some() {
+        let _ = gdbus_call(
+            "SetSessionIdentity",
+            &[
+                key.to_owned(),
+                label.to_owned(),
+                avatar_png.to_owned(),
+                true.to_string(),
+            ],
+            deadline,
+        );
+    } else {
+        set_session_label(label);
+    }
+}
+
 /// Hide the agent cursor.
 pub fn hide_cursor() {
     let _ = gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP));
@@ -1326,7 +1351,10 @@ mod tests {
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
         // v12 draws the tip, not the canvas centre, on the cursor point.
-        assert!(EXTENSION_SOURCE.contains("return 12;"));
+        // v13 adds the per-cursor identity (name and avatar) badge.
+        assert!(EXTENSION_SOURCE.contains("SetSessionIdentity(key, label, avatar, authoritative)"));
+        assert_eq!(SESSION_IDENTITY_API_VERSION, 13);
+        assert!(EXTENSION_SOURCE.contains("return 13;"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
         assert!(EXTENSION_SOURCE.contains("function drawCursorHalo"));
@@ -1356,7 +1384,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], 12);
+        assert_eq!(metadata["version"], 13);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

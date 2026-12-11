@@ -109,7 +109,7 @@ fn all_pids() -> Vec<i32> {
 
 /// The executable path of one live pid, via `proc_pidpath`. `None` when the
 /// process has already exited or its path is not readable.
-fn path_of_pid(pid: i32) -> Option<String> {
+pub(crate) fn path_of_pid(pid: i32) -> Option<String> {
     extern "C" {
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
     }
@@ -1123,18 +1123,6 @@ pub(crate) fn process_command(pid: i32) -> Option<String> {
     (!raw.is_empty()).then_some(raw)
 }
 
-/// The name `[list_running_apps]` gives `pid` when it lists it, read from that
-/// process's own bundle; `None` when the process is not in an app bundle with a
-/// name and identifier, so it cannot be listed. A `Some` does not mean the pid
-/// is listed: the listing also filters background bundles and windowless
-/// processes outside the app directories.
-pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
-    let exec_path = path_of_pid(pid)?;
-    let app_path = bundle_root_of_executable(&exec_path)?;
-    let plist = format!("{app_path}/Contents/Info.plist");
-    read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
-}
-
 /// The names `pid`'s bundle has before localization: its `.app` file name and
 /// the display, bundle and executable names in its Info.plist. WindowServer
 /// names a window's owner in the system language (`计算器` on a Chinese Mac),
@@ -1868,7 +1856,7 @@ mod tests {
                     scans.fetch_add(1, Ordering::SeqCst);
                     // Widen the race window: a non-single-flight
                     // implementation lets every racer enter here.
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    crate::timing::sleep(std::time::Duration::from_millis(30));
                     Vec::new()
                 })
             }));

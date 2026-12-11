@@ -72,6 +72,14 @@ pub struct KeyFocus {
     pub window: Option<crate::ax::exact_target::AxWindowId>,
     /// The window holding the app's `AXFocusedUIElement`.
     pub element_window: Option<u32>,
+    /// The window of the focused element's top-level element: the sheet a
+    /// sheet's control is in, or the sheet itself when it holds the focus.
+    /// (Its `AXWindow`, [`Self::element_window`], is the window the sheet is
+    /// attached to.)
+    pub element_top_level: Option<u32>,
+    /// When the focused window is a sheet that takes posted keys (an alert or
+    /// prompt; not an Open or Save panel), the window it is attached to.
+    pub sheet_of: Option<u32>,
 }
 
 impl KeyFocus {
@@ -81,8 +89,22 @@ impl KeyFocus {
     /// target when it held). The focused element is not used here: VCL keeps
     /// reporting a modeless dialog's field as focused after its document
     /// window has become key and is receiving the keys.
+    ///
+    /// A sheet attached to `target` that takes posted keys counts as
+    /// `target`: it is modal to that window, AppKit keeps it key while it is
+    /// up, and a person typing into the window types into the sheet.
+    /// Only when the app's focused element is proven to be the sheet or in
+    /// it (its top-level element is the sheet), though: a panel whose
+    /// contents another process serves (a file panel, whatever it calls
+    /// itself) shows no focused element of its own, and keys posted to the
+    /// app never reach it.
     fn routes_to(self, target: u32) -> bool {
-        self.window.is_some_and(|window| window.is(target))
+        self.window.is_some_and(|window| {
+            window.own == target
+                || (window.root == target
+                    && self.sheet_of == Some(target)
+                    && self.element_top_level == Some(window.own))
+        })
     }
 
     /// `target` is key with nothing left to prime. A focused window without
@@ -91,6 +113,20 @@ impl KeyFocus {
     fn settled_on(self, target: u32) -> bool {
         self.routes_to(target) && self.element_window.is_some()
     }
+}
+
+/// Keys were not posted: the target could not be confirmed as the window
+/// keys posted to the app go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyWindowUnconfirmed {
+    /// The app named no focused window (or did not answer in time), so
+    /// where keys would go is unknown, rather than another of its windows.
+    pub focus_unknown: bool,
+    /// The target is not the app's main window and could not be made main
+    /// (see [`main_window_step`]): menu key equivalents would act on the
+    /// main window.
+    pub not_main: bool,
+    pub reason: String,
 }
 
 /// Make `target` the app's key window and PROVE it before any key is posted.
@@ -106,7 +142,7 @@ pub fn prime_exact_window_key(
     mut focus: impl FnMut() -> KeyFocus,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
-) -> Result<KeyPrime, String> {
+) -> Result<KeyPrime, KeyWindowUnconfirmed> {
     if focus().settled_on(target) {
         return Ok(KeyPrime::AlreadyKey);
     }
@@ -122,14 +158,18 @@ pub fn prime_exact_window_key(
         return Ok(KeyPrime::AxFocusedWindow);
     }
     let now = focus();
-    Err(format!(
-        "window {target} could not be confirmed as the app's key window (the app's focused \
-         window is {:?}, its focused element is in window {:?}), so no keys were sent: they \
-         could have gone to another window of the same app. Close the other window, or use \
-         delivery_mode:\"foreground\"",
-        now.window.map(|window| window.own),
-        now.element_window
-    ))
+    Err(KeyWindowUnconfirmed {
+        focus_unknown: now.window.is_none(),
+        not_main: false,
+        reason: format!(
+            "window {target} could not be confirmed as the app's key window (the app's focused \
+             window is {:?}, its focused element is in window {:?}), so no keys were sent: they \
+             could have gone to another window of the same app. Close the other window, or use \
+             delivery_mode:\"foreground\"",
+            now.window.map(|window| window.own),
+            now.element_window
+        ),
+    })
 }
 
 /// Holds an exact window as the app's key window; hands key back on drop
@@ -150,6 +190,153 @@ impl WindowKeyScope {
     /// Keep `lease` for as long as this scope holds the window key.
     pub fn hold_activation(&mut self, lease: crate::input::appkit_activation::ActivationLease) {
         self.activation = Some(lease);
+    }
+}
+
+/// What a background key post does about the app's main window.
+///
+/// Key status alone moves where typed characters go, not where a menu key
+/// equivalent goes: AppKit sends cmd-key shortcuts through the menu bar to
+/// the app's main window (Chrome's cmd+L focuses the main window's address
+/// bar, whatever window is key). So a window that is not main is made main
+/// for the post, as a background press does. That brings it to the top of
+/// the app's own windows; the app stays behind the user's app, which keeps
+/// its key window. Main is not handed back: a batch's keys arrive as
+/// separate posts (cmd+L, then the text, then Return), and handing main back
+/// in between moved the browser's address bar focus to the other window, so
+/// the text was appended to the old address. The window stays main, as after
+/// a background press. When the app is the user's front app, making another
+/// of its windows main would move the window the user is working in, so the
+/// keys are refused instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainStep {
+    /// The target is main already, cannot be main (a panel, a sheet), or
+    /// the app names no main window: nothing to do.
+    Keep,
+    Make,
+    Refuse,
+}
+
+pub fn main_window_step(
+    target: u32,
+    main: Option<u32>,
+    target_can_be_main: bool,
+    app_in_front: bool,
+) -> MainStep {
+    match main {
+        Some(main) if main != target && target_can_be_main => {
+            if app_in_front {
+                MainStep::Refuse
+            } else {
+                MainStep::Make
+            }
+        }
+        _ => MainStep::Keep,
+    }
+}
+
+/// `pid`'s `AXMainWindow`.
+fn main_window_of_pid(pid: pid_t) -> Option<u32> {
+    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let main = copy_element_attr(app, "AXMainWindow");
+        core_foundation::base::CFRelease(app as _);
+        let main = main?;
+        let id = ax_get_window_id(main);
+        core_foundation::base::CFRelease(main as _);
+        id
+    }
+}
+
+/// Run `f` on `pid`'s accessibility window `wid`.
+fn with_ax_window<T>(
+    pid: pid_t,
+    wid: u32,
+    f: impl FnOnce(crate::ax::bindings::AXUIElementRef) -> T,
+) -> Option<T> {
+    use crate::ax::bindings::{ax_get_window_id, copy_ax_windows, AXUIElementCreateApplication};
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for window in copy_ax_windows(app) {
+            if found.is_none() && ax_get_window_id(window) == Some(wid) {
+                found = Some(window);
+            } else {
+                core_foundation::base::CFRelease(window as _);
+            }
+        }
+        core_foundation::base::CFRelease(app as _);
+        let window = found?;
+        let result = f(window);
+        core_foundation::base::CFRelease(window as _);
+        Some(result)
+    }
+}
+
+fn window_can_be_main(pid: pid_t, wid: u32) -> bool {
+    with_ax_window(pid, wid, |window| unsafe {
+        crate::ax::bindings::is_attribute_settable(window, "AXMain")
+    })
+    .unwrap_or(false)
+}
+
+fn set_main_window(pid: pid_t, wid: u32) -> bool {
+    with_ax_window(pid, wid, |window| unsafe {
+        crate::ax::bindings::set_bool_attr_true(window, "AXMain") == 0
+    })
+    .unwrap_or(false)
+}
+
+/// Make `target` the app's main window for a key post (see [`MainStep`]),
+/// confirmed by re-reading it.
+fn enter_main_window(pid: pid_t, target: u32) -> Result<(), KeyWindowUnconfirmed> {
+    let main = main_window_of_pid(pid);
+    let step = main_window_step(
+        target,
+        main,
+        window_can_be_main(pid, target),
+        crate::apps::frontmost_pid() == Some(pid),
+    );
+    let refused = |reason: String| KeyWindowUnconfirmed {
+        focus_unknown: false,
+        not_main: true,
+        reason,
+    };
+    match (step, main) {
+        (MainStep::Make, Some(previous)) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            let made = set_main_window(pid, target) && {
+                while main_window_of_pid(pid) != Some(target)
+                    && std::time::Instant::now() < deadline
+                {
+                    crate::timing::sleep(std::time::Duration::from_millis(30));
+                }
+                main_window_of_pid(pid) == Some(target)
+            };
+            if made {
+                Ok(())
+            } else {
+                Err(refused(format!(
+                    "window {target} could not be made the app's main window (window \
+                     {previous} is), so no keys were sent: a shortcut would have acted on \
+                     the main window. Use delivery_mode:\"foreground\""
+                )))
+            }
+        }
+        (MainStep::Refuse, Some(main)) => Err(refused(format!(
+            "window {target} is not the app's main window (window {main} is), and the app \
+             is the user's front app: making it main would move the window the user is \
+             working in, so no keys were sent. Ask the user first, or act on its elements \
+             by element_token"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -238,10 +425,27 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
 }
 
 /// The app's focus as Accessibility reports it.
+///
+/// Every request of the reading shares one deadline: what it could not ask
+/// in time reads as unknown, which never routes keys anywhere.
 fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+    let deadline =
+        crate::ax::bindings::RequestDeadline::after(crate::ax::bindings::FOCUS_READ_BUDGET);
+    key_focus_of_pid_within(pid, &|element| unsafe { deadline.admit(element) })
+}
+
+/// [`key_focus_of_pid`] with `admit` asked before each element's requests.
+fn key_focus_of_pid_within(
+    pid: pid_t,
+    admit: &dyn Fn(crate::ax::bindings::AXUIElementRef) -> bool,
+) -> KeyFocus {
+    let window = crate::ax::bindings::focused_window_id_of_pid_within(pid, admit);
+    let element = crate::ax::bindings::focused_element_windows_of_pid_within(pid, admit);
     KeyFocus {
-        window: crate::ax::bindings::focused_window_id_of_pid(pid),
-        element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
+        window,
+        element_window: element.window,
+        element_top_level: element.top_level,
+        sheet_of: crate::ax::exact_target::focused_sheet_owner_of_pid(pid, admit),
     }
 }
 
@@ -279,12 +483,12 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
         let mut defocus = focus_record(current);
         defocus[0x8A] = 0x02;
         ok &= send(&defocus);
-        std::thread::sleep(KEY_RECORD_SETTLE);
+        crate::timing::sleep(KEY_RECORD_SETTLE);
     }
     let mut focus = focus_record(target);
     focus[0x8A] = 0x01;
     ok &= send(&focus);
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    crate::timing::sleep(KEY_RECORD_SETTLE);
     for event_kind in [0x01, 0x02] {
         ok &= send(&make_key_window_record(target, event_kind));
     }
@@ -296,10 +500,10 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
 fn await_key_focus(pid: pid_t, target: u32, budget: std::time::Duration) {
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    crate::timing::sleep(KEY_RECORD_SETTLE);
     let deadline = std::time::Instant::now() + budget;
     while !key_focus_of_pid(pid).settled_on(target) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        crate::timing::sleep(std::time::Duration::from_millis(40));
     }
 }
 
@@ -326,10 +530,14 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
 /// Make `target_wid` the app's key window (no activation, no raise, no
 /// pointer), confirmed by re-reading the app's focus, and return a guard that
 /// hands key back. `Err` when it cannot be confirmed.
-pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
+pub fn enter_exact_window_key(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyWindowUnconfirmed> {
     let before = key_focus_of_pid(pid);
     let previous = before.window.map(|window| window.own);
     let order_before = app_window_order(pid);
+    enter_main_window(pid, target_wid)?;
     let primed = prime_exact_window_key(
         target_wid,
         || key_focus_of_pid(pid),
@@ -348,7 +556,7 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
             ok
         },
     )
-    .map_err(|message| {
+    .map_err(|mut refusal| {
         let blocker = key_focus_of_pid(pid)
             .window
             .map(|window| window.own)
@@ -359,7 +567,11 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
                     .unwrap_or_default();
                 (own, title)
             });
-        with_blocker_hint(message, blocker.as_ref().map(|(id, t)| (*id, t.as_str())))
+        refusal.reason = with_blocker_hint(
+            refusal.reason,
+            blocker.as_ref().map(|(id, t)| (*id, t.as_str())),
+        );
+        refusal
     })?;
     Ok(WindowKeyScope {
         pid,
@@ -559,8 +771,27 @@ fn get_connection_psn_fn() -> Option<GetConnectionPSNFn> {
 }
 
 fn post_event_record_to_fn() -> Option<PostEventRecordToFn> {
+    // Every path that posts a focus record looks the poster up first. The
+    // capability probe also looks it up without posting; that only makes the
+    // next press prime its window again.
+    note_key_record();
     static SYM: OnceLock<Option<PostEventRecordToFn>> = OnceLock::new();
     *SYM.get_or_init(|| find_sym(b"SLPSPostEventRecordTo\0").map(|p| unsafe { as_fn(p) }))
+}
+
+/// Advanced before every focus or defocus record the driver posts to a
+/// process. Equal values before and after a span prove the driver moved no
+/// window's key status in between.
+static KEY_RECORD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current focus-record generation (see [`KEY_RECORD_GENERATION`]).
+pub fn key_record_generation() -> u64 {
+    KEY_RECORD_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Advance [`KEY_RECORD_GENERATION`] for a focus record about to be posted.
+pub(crate) fn note_key_record() {
+    KEY_RECORD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn get_front_process_fn() -> Option<GetFrontProcessFn> {
@@ -1475,7 +1706,7 @@ fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(ACTIVATION_POLL_INTERVAL);
+        crate::timing::sleep(ACTIVATION_POLL_INTERVAL);
     }
 }
 
@@ -1578,7 +1809,7 @@ fn sibling_holds_focus(
 /// been processed, after the same settle the activation path waits.
 fn deliver_then_repin_overlay(action: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     let result = action();
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
     crate::cursor::overlay::request_repin();
     result
 }
@@ -1652,7 +1883,7 @@ pub fn with_foreground_hid_activation(
     }
 
     let result = action();
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    crate::timing::sleep(std::time::Duration::from_millis(40));
 
     if prev_ok {
         unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
@@ -1740,7 +1971,7 @@ mod tests {
                     let _nested = foreground_turn();
                     let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
                     max_inside.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    crate::timing::sleep(std::time::Duration::from_millis(5));
                     inside.fetch_sub(1, Ordering::SeqCst);
                 })
             })
@@ -1818,7 +2049,9 @@ mod tests {
 
 #[cfg(test)]
 mod key_prime_tests {
-    use super::{prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
+    use super::{
+        key_focus_of_pid_within, prime_exact_window_key, restore_target, KeyFocus, KeyPrime,
+    };
     use crate::ax::exact_target::AxWindowId;
     use std::cell::Cell;
 
@@ -1826,6 +2059,8 @@ mod key_prime_tests {
         KeyFocus {
             window: window.map(AxWindowId::window),
             element_window,
+            element_top_level: element_window,
+            sheet_of: None,
         }
     }
 
@@ -1836,7 +2071,11 @@ mod key_prime_tests {
                 own: 15304,
                 root: 167,
             }),
-            element_window: Some(15304),
+            // A sheet's control names the window the sheet is attached to as
+            // its AXWindow; its top-level element is the sheet itself.
+            element_window: Some(167),
+            element_top_level: Some(15304),
+            sheet_of: Some(167),
         }
     }
 
@@ -1851,14 +2090,14 @@ mod key_prime_tests {
         }
         // A sibling window of the app is still refused.
         let r = prime_exact_window_key(200, sheet_focused, || true, || true);
-        assert!(r.unwrap_err().contains("no keys were sent"));
+        assert!(r.unwrap_err().reason.contains("no keys were sent"));
     }
 
     /// The parent window focused does not prove keys reach its sheet.
     #[test]
     fn a_focused_parent_does_not_confirm_its_sheet() {
         let r = prime_exact_window_key(15304, || at(Some(167), Some(167)), || true, || true);
-        assert!(r.unwrap_err().contains("no keys were sent"));
+        assert!(r.unwrap_err().reason.contains("no keys were sent"));
     }
 
     #[test]
@@ -1887,6 +2126,154 @@ mod key_prime_tests {
             || panic!("ax"),
         );
         assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    }
+
+    /// A prompt sheet open on the target, as AppKit reports it (measured on
+    /// macOS): the app's focused window is the sheet (1729), its focused
+    /// element is the sheet's text field, whose `AXWindow` is the window the
+    /// sheet is attached to (1721) and whose `AXTopLevelUIElement` is the
+    /// sheet. Keys addressed to the target go to the sheet, as a person's
+    /// would, with nothing to prime and nothing to hand back.
+    #[test]
+    fn a_prompt_sheet_attached_to_the_target_takes_its_keys() {
+        let sheet = KeyFocus {
+            window: Some(AxWindowId {
+                own: 1729,
+                root: 1721,
+            }),
+            element_window: Some(1721),
+            element_top_level: Some(1729),
+            sheet_of: Some(1721),
+        };
+        let r = prime_exact_window_key(1721, || sheet, || panic!("record"), || panic!("ax"));
+        assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    }
+
+    /// A sheet with only buttons holds the focus itself: the focused element
+    /// is the sheet, whose `AXWindow` is again the host window. Return must
+    /// reach its default button.
+    #[test]
+    fn a_button_only_sheet_attached_to_the_target_takes_its_keys() {
+        let sheet = KeyFocus {
+            window: Some(AxWindowId {
+                own: 1729,
+                root: 1721,
+            }),
+            element_window: Some(1721),
+            element_top_level: Some(1729),
+            sheet_of: Some(1721),
+        };
+        let r = prime_exact_window_key(1721, || sheet, || panic!("record"), || panic!("ax"));
+        assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    }
+
+    /// A panel whose contents another process serves (a file panel, whatever
+    /// its identifier) shows no focused element of its own, and keys posted
+    /// to the app never reach it: it does not stand in for the target, nor
+    /// does a sheet whose focused element is proven in another window.
+    #[test]
+    fn a_sheet_without_its_own_focused_element_does_not_take_keys() {
+        for (element_window, element_top_level) in [
+            (None, None),
+            (Some(1721), None),
+            (Some(1721), Some(1721)),
+            (Some(30), Some(30)),
+        ] {
+            let focus = KeyFocus {
+                window: Some(AxWindowId {
+                    own: 1729,
+                    root: 1721,
+                }),
+                element_window,
+                element_top_level,
+                sheet_of: Some(1721),
+            };
+            let r = prime_exact_window_key(1721, || focus, || true, || true);
+            let err = r.unwrap_err();
+            assert!(
+                !err.focus_unknown,
+                "{element_window:?} {element_top_level:?}"
+            );
+        }
+    }
+
+    /// With no focused window named (or none read in time), where keys
+    /// would go is unknown, which the refusal says, rather than naming
+    /// another window.
+    #[test]
+    fn an_unknown_focus_is_refused_as_unknown() {
+        let r = prime_exact_window_key(7, || at(None, None), || true, || true);
+        assert!(r.unwrap_err().focus_unknown);
+        let r = prime_exact_window_key(7, || at(Some(9), Some(9)), || true, || true);
+        assert!(!r.unwrap_err().focus_unknown);
+    }
+
+    /// A shortcut acts on the app's main window, so a window that is not
+    /// main is made main for the keys, unless the app is the user's front
+    /// app, where that would move the window they are working in.
+    #[test]
+    fn keys_to_a_window_that_is_not_main_make_it_main_or_are_refused_in_front() {
+        use super::{main_window_step, MainStep};
+        // Behind the user's app: made main for the post.
+        assert_eq!(main_window_step(7, Some(9), true, false), MainStep::Make);
+        // The user's front app: refused, nothing moved.
+        assert_eq!(main_window_step(7, Some(9), true, true), MainStep::Refuse);
+        // Main already, in front or not.
+        assert_eq!(main_window_step(7, Some(7), true, true), MainStep::Keep);
+        assert_eq!(main_window_step(7, Some(7), true, false), MainStep::Keep);
+        // A panel or sheet cannot be main; an app with no main window.
+        assert_eq!(main_window_step(7, Some(9), false, false), MainStep::Keep);
+        assert_eq!(main_window_step(7, None, true, true), MainStep::Keep);
+    }
+
+    /// A focus reading past its deadline asks nothing more and knows
+    /// nothing, which routes keys nowhere.
+    #[test]
+    fn a_focus_reading_past_its_deadline_asks_nothing_and_routes_nowhere() {
+        let asked = Cell::new(0);
+        let focus = key_focus_of_pid_within(std::process::id() as libc::pid_t, &|_| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert_eq!(
+            focus,
+            KeyFocus {
+                window: None,
+                element_window: None,
+                element_top_level: None,
+                sheet_of: None,
+            }
+        );
+        // Once per application element, before its first request.
+        assert_eq!(asked.get(), 3);
+        assert!(!focus.routes_to(7));
+    }
+
+    /// A sheet on another window of the app is that window's, not the
+    /// target's: the target must still be made key and confirmed.
+    #[test]
+    fn a_sheet_on_another_window_does_not_stand_in_for_the_target() {
+        let focus = Cell::new(KeyFocus {
+            window: Some(AxWindowId { own: 21, root: 9 }),
+            element_window: Some(9),
+            element_top_level: Some(21),
+            sheet_of: Some(9),
+        });
+        let r = prime_exact_window_key(7, || focus.get(), || true, || true);
+        assert!(r.is_err());
+        let records = Cell::new(0);
+        let r = prime_exact_window_key(
+            7,
+            || focus.get(),
+            || {
+                records.set(records.get() + 1);
+                focus.set(at(Some(7), Some(7)));
+                true
+            },
+            || panic!("ax"),
+        );
+        assert_eq!(r, Ok(KeyPrime::KeyRecords));
+        assert_eq!(records.get(), 1);
     }
 
     /// LibreOffice that was never active: AX names the window but no element
@@ -2001,7 +2388,7 @@ mod key_prime_tests {
     fn unconfirmed_key_window_refuses_instead_of_leaking() {
         for focused in [at(Some(9), Some(9)), at(None, None), at(Some(9), Some(7))] {
             let r = prime_exact_window_key(7, || focused, || true, || true);
-            assert!(r.unwrap_err().contains("no keys were sent"));
+            assert!(r.unwrap_err().reason.contains("no keys were sent"));
         }
     }
 }

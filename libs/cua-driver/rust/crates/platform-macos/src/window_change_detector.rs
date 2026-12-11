@@ -573,7 +573,7 @@ impl Snapshot {
         settled: &mut impl FnMut() -> bool,
     ) -> Result<Changes, Self> {
         loop {
-            std::thread::sleep(poll_interval);
+            crate::timing::sleep(poll_interval);
             if let Some(changes) = self.observe_once(observe) {
                 return Ok(changes);
             }
@@ -603,7 +603,7 @@ impl Snapshot {
             .name("cua-window-watch".into())
             .spawn(move || {
                 loop {
-                    std::thread::sleep(poll_interval);
+                    crate::timing::sleep(poll_interval);
                     if !still_mine() {
                         return;
                     }
@@ -626,7 +626,7 @@ impl Snapshot {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if !remaining.is_zero() {
-                    std::thread::sleep(remaining);
+                    crate::timing::sleep(remaining);
                 }
                 focus_arbiter::release_detached(id);
             });
@@ -669,12 +669,13 @@ impl Snapshot {
     }
 }
 
-/// The host's visible layer-0 windows.
+/// The host's visible app windows: normal windows and the floating and modal
+/// panels an action can open (a dialog is raised to the modal-panel level).
 fn host_windows() -> Vec<WindowInfo> {
-    windows::visible_windows_without_spaces()
+    windows::visible_app_windows()
 }
 
-/// One live observation for the poll loop: layer-0 windows and the frontmost pid.
+/// One live observation for the poll loop: app windows and the frontmost pid.
 fn observe_host() -> (Vec<WindowInfo>, Option<i32>) {
     (host_windows(), apps::frontmost_pid())
 }
@@ -1129,7 +1130,7 @@ mod tests {
             observation_bounds_from(Some("3000"), Some("10")),
             BATCH_REPORT_WINDOW,
             move || {
-                if started.elapsed() > Duration::from_millis(40) {
+                if started.elapsed() > Duration::from_millis(5) {
                     (
                         vec![win(1, 7, "App", "Main"), win(2, 7, "App", "Menu")],
                         Some(7),
@@ -1180,7 +1181,7 @@ mod tests {
         opened.store(true, Ordering::SeqCst);
         let wait_until = Instant::now() + Duration::from_secs(2);
         while lock(&LATE).is_none() && Instant::now() < wait_until {
-            std::thread::sleep(Duration::from_millis(10));
+            crate::timing::sleep(Duration::from_millis(10));
         }
         assert!(
             take_late().is_some_and(|late| late.new_windows.len() == 1),
@@ -1282,7 +1283,7 @@ mod tests {
         opened.store(true, Ordering::SeqCst);
         let wait_until = Instant::now() + Duration::from_secs(2);
         while lock(&LATE).is_none() && Instant::now() < wait_until {
-            std::thread::sleep(Duration::from_millis(10));
+            crate::timing::sleep(Duration::from_millis(10));
         }
         let mut next =
             WindowChangeDetector::capture_from(HashSet::from([1, 2]), Some(7), false, None);
@@ -1316,9 +1317,9 @@ mod tests {
             },
         );
         focus_arbiter::end_detached();
-        std::thread::sleep(Duration::from_millis(40));
+        crate::timing::sleep(Duration::from_millis(40));
         let after_end = observations.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(80));
+        crate::timing::sleep(Duration::from_millis(80));
         assert_eq!(observations.load(Ordering::SeqCst), after_end);
         assert!(lock(&LATE).is_none());
     }
