@@ -125,6 +125,56 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether DWM reports `hwnd` as cloaked: user32 calls it visible, but DWM
+/// draws none of it on this screen. A window on another virtual desktop, a
+/// suspended Store app's frame and a Store app's own content window are
+/// cloaked. Unlike [`window_is_cloaked`], a failed read is not cloaked, so an
+/// ordinary window whose attribute cannot be read stays listed and shown.
+pub(crate) fn is_cloaked(hwnd: u64) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+/// The window class of a Store (UWP) app's own content window. The person
+/// sees it only inside its `ApplicationFrameWindow`, which DWM composes it
+/// into; while it is hosted there, the content window itself is cloaked and
+/// keeps a stale position of its own.
+const STORE_APP_CONTENT_CLASS: &str = "Windows.UI.Core.CoreWindow";
+
+/// How one top-level window from `EnumWindows` is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// Not a window a person sees or works in.
+    Omitted,
+    Listed {
+        is_on_screen: bool,
+    },
+}
+
+/// A cloaked Store app content window is left out: its frame lists the same
+/// app at the place the person sees it, with the same controls, while the
+/// content window's own position is stale, so a capture or click there lands
+/// on whatever else is on the screen at that place. Any other cloaked window
+/// (on another virtual desktop, a suspended app's frame) stays addressable
+/// but is not on screen, like a minimized one.
+fn listing(class: &str, cloaked: bool, minimized: bool) -> Listing {
+    if cloaked && class == STORE_APP_CONTENT_CLASS {
+        return Listing::Omitted;
+    }
+    Listing::Listed {
+        is_on_screen: !minimized && !cloaked,
+    }
+}
+
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
     exact_window_from_probe(pid, hwnd, window_info_by_handle)
@@ -343,6 +393,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     }
     let minimized = unsafe { IsIconic(native) }.as_bool();
     let (x, y, width, height) = get_window_bounds(native);
+    let cloaked = is_cloaked(hwnd);
     Some(WindowInfo {
         hwnd,
         pid,
@@ -351,7 +402,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
         y,
         width,
         height,
-        is_on_screen: !minimized,
+        is_on_screen: !minimized && !cloaked,
         minimized,
     })
 }
@@ -407,6 +458,14 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
 
+    let Listing::Listed { is_on_screen } = listing(
+        &window_class_name(hwnd),
+        is_cloaked(hwnd.0 as u64),
+        minimized,
+    ) else {
+        return TRUE;
+    };
+
     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
     let (x, y, w, h) = get_window_bounds(hwnd);
 
@@ -418,7 +477,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         y,
         width: w,
         height: h,
-        is_on_screen: !minimized,
+        is_on_screen,
         minimized,
     });
 
@@ -671,6 +730,70 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)
+}
+
+#[cfg(test)]
+mod cloaked_listing_tests {
+    use super::{listing, Listing};
+
+    #[test]
+    fn a_cloaked_store_app_content_window_is_left_out() {
+        assert_eq!(
+            listing("Windows.UI.Core.CoreWindow", true, false),
+            Listing::Omitted
+        );
+    }
+
+    #[test]
+    fn a_shown_store_app_content_window_stays_listed_on_screen() {
+        assert_eq!(
+            listing("Windows.UI.Core.CoreWindow", false, false),
+            Listing::Listed { is_on_screen: true }
+        );
+    }
+
+    #[test]
+    fn another_cloaked_window_is_listed_off_screen() {
+        assert_eq!(
+            listing("ApplicationFrameWindow", true, false),
+            Listing::Listed {
+                is_on_screen: false
+            }
+        );
+        assert_eq!(
+            listing("Chrome_WidgetWin_1", false, true),
+            Listing::Listed {
+                is_on_screen: false
+            }
+        );
+        assert_eq!(
+            listing("Chrome_WidgetWin_1", false, false),
+            Listing::Listed { is_on_screen: true }
+        );
+    }
+
+    /// On this desktop: a Store app such as Calculator, while open, has a
+    /// cloaked content window that must not be listed, and any other cloaked
+    /// window is listed off screen.
+    #[test]
+    fn the_live_listing_has_no_cloaked_content_window_and_no_cloaked_window_on_screen() {
+        use windows::Win32::Foundation::HWND;
+        for window in super::list_windows(None) {
+            if !super::is_cloaked(window.hwnd) {
+                continue;
+            }
+            let class = super::window_class_name(HWND(window.hwnd as *mut _));
+            assert_ne!(
+                class,
+                super::STORE_APP_CONTENT_CLASS,
+                "listed a cloaked content window: {window:?}"
+            );
+            assert!(
+                !window.is_on_screen,
+                "cloaked window listed on screen: {window:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
