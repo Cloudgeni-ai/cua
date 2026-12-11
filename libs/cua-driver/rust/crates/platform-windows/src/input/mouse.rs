@@ -807,11 +807,13 @@ fn send_click_synthesized_mods_impl(
             );
         }
         if activate {
-            let actual = GetForegroundWindow();
-            if !crate::win32::foreground_after_click_matches(
+            // A close or minimize click can move the foreground before its
+            // window is gone (see foreground_after_click_settles).
+            if !crate::win32::foreground_after_click_settles(
                 foreground_target.expect("foreground target captured before input"),
-                actual.0 as usize as u64,
+                CLICK_EFFECT_SETTLE,
             ) {
+                let actual = GetForegroundWindow();
                 bail!(
                     "foreground_unavailable: exact target HWND {:?} or a verified same-process \
                      post-action window was not foreground after the click \
@@ -825,6 +827,10 @@ fn send_click_synthesized_mods_impl(
 
     Ok(())
 }
+
+/// How long a foreground click's effect may take to leave its window in
+/// front or off the screen, such as a close or minimize animation.
+const CLICK_EFFECT_SETTLE: Duration = Duration::from_millis(1_500);
 
 fn cursor_still_at_injected_click(x: i32, y: i32, click_x: i32, click_y: i32) -> bool {
     x.abs_diff(click_x) <= 2 && y.abs_diff(click_y) <= 2
