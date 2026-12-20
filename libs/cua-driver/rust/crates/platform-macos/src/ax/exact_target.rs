@@ -17,9 +17,8 @@ use cua_driver_core::background_input::{
 
 use super::bindings::{
     attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_ax_windows_including,
-    copy_bool_attr, copy_children,
-    copy_children_limited, copy_element_attr, copy_string_attr, focused_element_of_pid,
-    AXUIElementCreateApplication, AXUIElementRef,
+    copy_bool_attr, copy_children, copy_children_limited, copy_element_attr, copy_string_attr,
+    focused_element_of_pid, AXUIElementCreateApplication, AXUIElementRef,
 };
 use super::snapshot::RetainedElement;
 use crate::windows::{all_windows, describe_window, resolve_window_owner, WindowOwner};

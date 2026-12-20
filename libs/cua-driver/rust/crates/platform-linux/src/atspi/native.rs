@@ -9866,10 +9866,9 @@ mod coord_tests {
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
         hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
         is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
-        listing_state,
-        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
-        screen_extent_rebase, select_click_target, select_web_document, toggle_checked,
-        wayland_window_origin, ApplicationSelection, ParentChain,
+        listing_state, project_screen_extents, rebase_renderer_window_offset,
+        scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
+        toggle_checked, wayland_window_origin, ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;

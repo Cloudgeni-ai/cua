@@ -186,7 +186,7 @@ fn visible_layer0(spaces: bool) -> WindowEnumeration {
 pub(crate) fn visible_app_windows() -> Vec<WindowInfo> {
     enumerate_windows(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        LayerFilter::ZeroAndModalPanels,
+        LayerFilter::AppLevels,
         None,
         false,
     )
@@ -427,6 +427,11 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
 /// panels and other app-modal dialogs.
 const MODAL_PANEL_LAYER: i32 = 8;
 
+/// `kCGFloatingWindowLevel`: the layer of an app's floating panels
+/// (inspectors, palettes, utility windows), which a person works in like any
+/// other of its windows.
+const FLOATING_PANEL_LAYER: i32 = 3;
+
 /// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
 /// The system keeps invisible helpers on that layer too (UserNotificationCenter
 /// holds an untitled 4×4 pt window at alpha 0 that WindowServer reports on
@@ -438,12 +443,14 @@ const MIN_MODAL_PANEL_EDGE_PT: f64 = 40.0;
 enum LayerFilter {
     /// Normal application windows only.
     ZeroOnly,
-    /// Normal windows and modal panels — what `list_windows` reports without
-    /// a pid. A modal panel holds its app's key focus, so a caller that
-    /// cannot see it cannot answer it. A layer-8 window counts only when it
-    /// is visible (alpha above 0) and panel-sized; titles are not required,
-    /// since alerts are often untitled.
-    ZeroAndModalPanels,
+    /// Normal windows, floating panels and modal panels — what `list_windows`
+    /// reports without a pid. A modal panel holds its app's key focus, so a
+    /// caller that cannot see it cannot answer it. A layer-8 window counts
+    /// only when it is visible (alpha above 0) and panel-sized; titles are
+    /// not required, since alerts are often untitled. A floating panel counts
+    /// when it has an area: an app can keep a 0×0 one around as a placeholder
+    /// (System Settings' Accessibility agent does), which no one sees.
+    AppLevels,
     /// Every layer, accessory windows included.
     AnyLayer,
 }
@@ -452,8 +459,11 @@ impl LayerFilter {
     fn admits(self, window: &WindowDescription) -> bool {
         match self {
             LayerFilter::ZeroOnly => window.layer == 0,
-            LayerFilter::ZeroAndModalPanels => {
+            LayerFilter::AppLevels => {
                 window.layer == 0
+                    || (window.layer == FLOATING_PANEL_LAYER
+                        && window.bounds.width >= 1.0
+                        && window.bounds.height >= 1.0)
                     || (window.layer == MODAL_PANEL_LAYER
                         && window.alpha > 0.0
                         && window.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
@@ -464,8 +474,8 @@ impl LayerFilter {
     }
 }
 
-/// The windows `list_windows` reports without a pid: normal windows and
-/// modal panels, with the Space snapshot.
+/// The windows `list_windows` reports without a pid: normal windows,
+/// floating panels and modal panels, with the Space snapshot.
 pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
@@ -474,7 +484,7 @@ pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> Window
     };
     enumerate_windows(
         on_screen | kCGWindowListExcludeDesktopElements,
-        LayerFilter::ZeroAndModalPanels,
+        LayerFilter::AppLevels,
         None,
         true,
     )
@@ -1095,7 +1105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {
+    fn the_window_list_admits_floating_and_modal_panels_and_no_other_accessory_layer() {
         let window =
             |layer: i32, alpha: f64, width: f64, height: f64, title: &str| WindowDescription {
                 window_id: 1,
@@ -1113,40 +1123,28 @@ mod tests {
                 alpha,
             };
         let panel = |layer| window(layer, 1.0, 420.0, 180.0, "");
-        // Floating panels, the Dock, the menu bar, status items, pop-up menus.
-        for accessory in [-1, 3, 20, 24, 25, 101] {
-            assert!(!LayerFilter::ZeroAndModalPanels.admits(&panel(accessory)));
+        // The Dock, the menu bar, status items, pop-up menus.
+        for accessory in [-1, 20, 24, 25, 101] {
+            assert!(!LayerFilter::AppLevels.admits(&panel(accessory)));
         }
-        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(0)));
+        assert!(LayerFilter::AppLevels.admits(&panel(0)));
+        // A floating panel (an inspector, a palette) is one of its app's
+        // working windows; a 0×0 placeholder on that layer is not.
+        assert!(LayerFilter::AppLevels.admits(&panel(FLOATING_PANEL_LAYER)));
+        assert!(!LayerFilter::AppLevels.admits(&window(FLOATING_PANEL_LAYER, 1.0, 0.0, 0.0, "")));
+        assert!(!LayerFilter::AppLevels.admits(&window(FLOATING_PANEL_LAYER, 1.0, 420.0, 0.0, "")));
+        assert!(!LayerFilter::ZeroOnly.admits(&panel(FLOATING_PANEL_LAYER)));
         // An untitled alert is still a modal panel.
-        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(MODAL_PANEL_LAYER)));
+        assert!(LayerFilter::AppLevels.admits(&panel(MODAL_PANEL_LAYER)));
         // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
         let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
-        assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        assert!(!LayerFilter::AppLevels.admits(&helper));
         // Each condition alone excludes a layer-8 window.
-        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
-            MODAL_PANEL_LAYER,
-            0.0,
-            420.0,
-            180.0,
-            ""
-        )));
-        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
-            MODAL_PANEL_LAYER,
-            1.0,
-            4.0,
-            180.0,
-            ""
-        )));
-        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
-            MODAL_PANEL_LAYER,
-            1.0,
-            420.0,
-            4.0,
-            ""
-        )));
+        assert!(!LayerFilter::AppLevels.admits(&window(MODAL_PANEL_LAYER, 0.0, 420.0, 180.0, "")));
+        assert!(!LayerFilter::AppLevels.admits(&window(MODAL_PANEL_LAYER, 1.0, 4.0, 180.0, "")));
+        assert!(!LayerFilter::AppLevels.admits(&window(MODAL_PANEL_LAYER, 1.0, 420.0, 4.0, "")));
         // Normal windows are not size- or alpha-filtered here.
-        assert!(LayerFilter::ZeroAndModalPanels.admits(&window(0, 0.0, 4.0, 4.0, "")));
+        assert!(LayerFilter::AppLevels.admits(&window(0, 0.0, 4.0, 4.0, "")));
         assert!(!LayerFilter::ZeroOnly.admits(&panel(MODAL_PANEL_LAYER)));
         assert!(LayerFilter::AnyLayer.admits(&panel(101)));
     }

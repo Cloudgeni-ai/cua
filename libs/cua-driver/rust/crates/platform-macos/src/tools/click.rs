@@ -421,11 +421,16 @@ fn window_closed(description: Option<&crate::windows::WindowDescription>) -> boo
 /// sheet over the target. A window that was already gone when the press ran
 /// (closed between the snapshot and the press) did not transition because of
 /// the press, so a dead element's error is not polled or reported as landed.
+/// Nor is an error that says the press never reached the app (an element
+/// already gone, an illegal argument, accessibility disabled): a window that
+/// closes meanwhile closed for another reason. Only the errors of
+/// [`press_error_may_have_opened_sheet`] are checked, cannot-complete included.
 fn press_window_outcome(
+    err: crate::ax::bindings::AXError,
     open_before_press: bool,
     observe: impl FnOnce() -> Option<ErroringPressWindowOutcome>,
 ) -> Option<ErroringPressWindowOutcome> {
-    if !open_before_press {
+    if !open_before_press || !press_error_may_have_opened_sheet(err) {
         return None;
     }
     observe()
@@ -3170,15 +3175,10 @@ fn perform_ax_click(
         // proved no sheet blocked `element` immediately before `perform_action`,
         // either transition within the single read-back window shows the press
         // ran; reporting it as failed invites a dangerous retry.
-        let check_opened_sheet = press_error_may_have_opened_sheet(err);
-        if let Some(outcome) = press_window_outcome(window_open_before_press, || {
+        if let Some(outcome) = press_window_outcome(err, window_open_before_press, || {
             press_window_outcome_within(
                 || !window_closed(crate::windows::describe_window(window_id).as_ref()),
-                || {
-                    check_opened_sheet
-                        && unsafe { crate::ax::exact_target::element_blocked_by_sheet(element) }
-                            == Some(true)
-                },
+                || unsafe { crate::ax::exact_target::element_blocked_by_sheet(element) } == Some(true),
                 SELECTION_READBACK_TIMEOUT,
                 SELECTION_READBACK_POLL,
             )
@@ -3934,22 +3934,65 @@ mod tests {
 
     #[test]
     fn only_a_window_open_before_the_press_counts_as_closed_or_sheet_blocked_by_it() {
+        use crate::ax::bindings::kAXErrorCannotComplete;
         assert_eq!(
-            press_window_outcome(true, || Some(ErroringPressWindowOutcome::Closed)),
+            press_window_outcome(kAXErrorCannotComplete, true, || Some(
+                ErroringPressWindowOutcome::Closed
+            )),
             Some(ErroringPressWindowOutcome::Closed)
         );
         assert_eq!(
-            press_window_outcome(true, || Some(ErroringPressWindowOutcome::OpenedSheet)),
+            press_window_outcome(kAXErrorCannotComplete, true, || Some(
+                ErroringPressWindowOutcome::OpenedSheet
+            )),
             Some(ErroringPressWindowOutcome::OpenedSheet)
         );
-        assert_eq!(press_window_outcome(true, || None), None);
+        assert_eq!(
+            press_window_outcome(kAXErrorCannotComplete, true, || None),
+            None
+        );
         // Already gone before the press: not its doing, and not even polled.
         assert_eq!(
-            press_window_outcome(false, || panic!(
+            press_window_outcome(kAXErrorCannotComplete, false, || panic!(
                 "a window missing before the press must not be polled"
             )),
             None
         );
+    }
+
+    /// A press the app may have taken (cannot complete, a failure an AppKit
+    /// app returns after acting) counts when its window then closes. An error
+    /// that says the press never reached the app does not, even when the
+    /// window happens to disappear meanwhile: the window is not even read.
+    #[test]
+    fn a_closing_window_counts_only_for_an_error_the_press_may_have_caused() {
+        use crate::ax::bindings::{
+            kAXErrorAPIDisabled, kAXErrorActionUnsupported, kAXErrorCannotComplete,
+            kAXErrorFailure, kAXErrorIllegalArgument, kAXErrorInvalidUIElement,
+        };
+        for taken in [
+            kAXErrorCannotComplete,
+            kAXErrorFailure,
+            kAXErrorActionUnsupported,
+        ] {
+            assert_eq!(
+                press_window_outcome(taken, true, || Some(ErroringPressWindowOutcome::Closed)),
+                Some(ErroringPressWindowOutcome::Closed),
+                "{taken}"
+            );
+        }
+        for never_reached in [
+            kAXErrorInvalidUIElement,
+            kAXErrorAPIDisabled,
+            kAXErrorIllegalArgument,
+        ] {
+            assert_eq!(
+                press_window_outcome(never_reached, true, || panic!(
+                    "{never_reached}: a window closing meanwhile closed for another reason"
+                )),
+                None
+            );
+        }
     }
 
     #[test]

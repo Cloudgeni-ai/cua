@@ -330,9 +330,7 @@ mod tests {
                 ..good()
             },
             BackgroundTargetFacts {
-                element: ElementAncestry::OutsideTargetWindow {
-                    owner_window_id: 9,
-                },
+                element: ElementAncestry::OutsideTargetWindow { owner_window_id: 9 },
                 ..good()
             },
             BackgroundTargetFacts {

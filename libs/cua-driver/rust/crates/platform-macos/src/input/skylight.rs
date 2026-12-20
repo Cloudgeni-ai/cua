@@ -592,7 +592,10 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
 /// A first-run window of the app (Welcome, Tip of the Day) that holds the key
 /// is closed first and the confirmation retried once, rather than refusing:
 /// the app has nothing waiting on it and every later key would be refused.
-pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, KeyWindowUnconfirmed> {
+pub fn enter_exact_window_key(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyWindowUnconfirmed> {
     match enter_exact_window_key_once(pid, target_wid) {
         Err(_)
             if first_run_blocker(pid, target_wid)
@@ -604,7 +607,10 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
     }
 }
 
-fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, KeyWindowUnconfirmed> {
+fn enter_exact_window_key_once(
+    pid: pid_t,
+    target_wid: u32,
+) -> Result<WindowKeyScope, KeyWindowUnconfirmed> {
     let before = key_focus_of_pid(pid);
     let previous = before.window.map(|window| window.own);
     let order_before = app_window_order(pid);
