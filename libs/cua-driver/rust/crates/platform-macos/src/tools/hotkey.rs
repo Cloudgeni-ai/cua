@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::HotkeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -150,45 +151,6 @@ fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
     }
 }
 
-/// The screenshot-pixel centre of a snapshot element in web content, so the
-/// pixel focus click can move the page's focus to it. `None` for an element
-/// outside a web area.
-async fn web_ax_focus_point(
-    pid: i32,
-    window_id: u32,
-    element: Option<crate::ax::snapshot::RetainedElement>,
-    element_index: Option<usize>,
-) -> Option<(f64, f64)> {
-    let (Some(element), Some(index)) = (element, element_index) else {
-        return None;
-    };
-    let web_element = element.clone();
-    let is_web = tokio::task::spawn_blocking(move || {
-        super::type_text::target_in_web_area(
-            pid,
-            Some((web_element.as_ptr(), Some(index))),
-            Some(window_id),
-        )
-    })
-    .await
-    .unwrap_or(true);
-    if !is_web {
-        return None;
-    }
-    tokio::task::spawn_blocking(move || unsafe {
-        let (screen_x, screen_y) = crate::ax::bindings::element_screen_center(
-            element.as_ptr() as crate::ax::bindings::AXUIElementRef
-        )?;
-        let frame = super::px_frame::resolve_window_px_frame(window_id).ok()?;
-        Some((
-            (screen_x - frame.bounds.x) * frame.scale,
-            (screen_y - frame.bounds.y) * frame.scale,
-        ))
-    })
-    .await
-    .unwrap_or(None)
-}
-
 fn screen_sharing_modifier_delivery_error(
     is_screen_sharing: bool,
     has_modifiers: bool,
@@ -250,7 +212,7 @@ impl Tool for HotkeyTool {
             let display = raw_keys.join("+");
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key, &modifier_refs)
             })
@@ -346,108 +308,43 @@ impl Tool for HotkeyTool {
         // ── Menu key equivalents in a background app ──
         // Background key events reach a window's views but never its app's
         // menu key equivalents, so a background cmd+s to TextEdit saved
-        // nothing while reporting "Pressed". When the combo is a menu item's
-        // key equivalent in a native app that is not in front, run that menu
-        // item in the background instead (verified for Save), or refuse when
-        // macOS keeps it disabled. No key events are sent on this route.
+        // nothing while reporting "Pressed". Such a combo runs its menu item
+        // in the background instead (verified for Save), or is refused when
+        // macOS keeps the item disabled.
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
-        // The combo's menu item when macOS keeps it disabled while the app is
-        // in the background. The keys are still sent (a view of the window
-        // can handle them), but they cannot run that menu command.
-        let mut disabled_menu_item: Option<String> = None;
         if !fg {
-            if let (Some(wid), Some(combo)) = (
-                window_id,
-                super::menu_equivalent::Combo::parse(&modifiers, &key),
-            ) {
-                let menu_item = tokio::task::spawn_blocking(move || {
-                    let native = !super::type_text::is_browser_pid(pid)
-                        && !crate::browser::electron_js::ElectronJs::is_electron(pid);
-                    let in_front = apps::frontmost_pid() == Some(pid);
-                    if native && !in_front {
-                        super::menu_equivalent::find(pid, &combo)
-                    } else {
-                        None
-                    }
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(item) = menu_item {
-                    // The menu command acts on the app's key window. Make the
-                    // addressed window key first, confirmed, or refuse: never
-                    // act on another window (CUA-1767).
-                    match super::acquire_key_scope(pid, Some(wid), false).await {
-                        Ok(scope) => key_scope = scope,
-                        Err(refusal) => return refusal,
-                    }
-                    // The menu command acts on the focused element. A pixel
-                    // target, or an element in web content (where AXFocused
-                    // can be acknowledged without moving the page's focus),
-                    // is focused with the pixel focus click (#5355).
-                    let focus_xy = match (px, py) {
-                        (Some(x), Some(y)) => Some((x, y)),
-                        (None, None) => {
-                            web_ax_focus_point(pid, wid, element_guard.clone(), element_index).await
-                        }
-                        _ => None,
-                    };
-                    if let Some((x, y)) = focus_xy {
-                        let lease = match super::gate_background_window_action(
-                            pid,
-                            wid,
-                            element_ptr,
-                            super::window_keyboard_action(
-                                cua_driver_core::background_input::BackgroundAction::GenericKey,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(lease) => lease,
-                            Err(refusal) => return refusal,
-                        };
-                        if let Err(error) = super::focus_by_pixel(
-                            &self.state,
-                            pid,
-                            Some(wid),
-                            x,
-                            y,
-                            false,
-                            args.opt_str("session"),
-                            args.opt_str("_session_id"),
-                            args.get("from_zoom")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                            Some(&lease),
-                        )
-                        .await
-                        {
-                            return error;
-                        }
-                    } else if let Some(ptr) = element_ptr {
-                        let focused =
-                            tokio::task::spawn_blocking(move || focus_hotkey_element(pid, ptr))
-                                .await;
-                        if !matches!(focused, Ok(Ok(()))) {
-                            return ToolResult::error(
+            if let Some(wid) = window_id {
+                match super::menu_equivalent::try_run_background_menu_equivalent(
+                    super::menu_equivalent::BackgroundMenuTarget {
+                        state: &self.state,
+                        args: &args,
+                        pid,
+                        window_id: wid,
+                        modifiers: &modifiers,
+                        key: &key,
+                        key_display: key_display.clone(),
+                        px,
+                        py,
+                        element_guard: element_guard.clone(),
+                        element_index,
+                    },
+                    move |ptr| {
+                        focus_hotkey_element(pid, ptr).map_err(|_| {
+                            ToolResult::error(
                                 "hotkey: the requested element did not take focus, so its menu \
                                  command was not run.",
-                            );
-                        }
+                            )
+                        })
+                    },
+                )
+                .await
+                {
+                    super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        return result;
                     }
-                    let menu_result = super::invoke_menu::run_in_background(
-                        pid,
-                        wid,
-                        item.path.clone(),
-                        super::invoke_menu::MenuRequest::KeyEquivalent(key_display.clone()),
-                    )
-                    .await;
-                    // Only unavailable background menus may fall back to keys;
-                    // target-safety refusals must survive this route unchanged.
-                    if !menu_allows_key_fallback(&menu_result) {
-                        return menu_result;
+                    super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
+                        key_scope = scope;
                     }
-                    disabled_menu_item = Some(item.path.join(" > "));
                 }
             }
         }
@@ -460,7 +357,7 @@ impl Tool for HotkeyTool {
         // window's focused field is positively browser chrome.
         if !fg && px.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
             if let Some(wid) = window_id {
-                let chrome = tokio::task::spawn_blocking(move || {
+                let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
                         && super::type_text::window_focus_is_browser_chrome_field(pid, wid)
                 })
@@ -527,7 +424,15 @@ impl Tool for HotkeyTool {
         // targeting; only the focus transport falls back through a hit-test
         // and, on the explicit foreground rung, a real click when required.
         let web_ax_focus_xy = match window_id {
-            Some(wid) => web_ax_focus_point(pid, wid, element_guard.clone(), element_index).await,
+            Some(wid) => {
+                super::menu_equivalent::web_ax_focus_point(
+                    pid,
+                    wid,
+                    element_guard.clone(),
+                    element_index,
+                )
+                .await
+            }
             None => None,
         };
 
@@ -537,11 +442,11 @@ impl Tool for HotkeyTool {
         // the previous app before returning.
         let coordinate_focus = {
             let focus_xy = match ((px, py), web_ax_focus_xy) {
-                ((Some(cx), Some(cy)), _) => Some((cx, cy)),
-                ((None, None), Some(center)) => Some(center),
+                ((Some(cx), Some(cy)), _) => Some((cx, cy, false)),
+                ((None, None), Some((cx, cy))) => Some((cx, cy, true)),
                 _ => None,
             };
-            if let Some((cx, cy)) = focus_xy {
+            if let Some((cx, cy, native_pixels)) = focus_xy {
                 let from_zoom = args
                     .get("from_zoom")
                     .and_then(|v| v.as_bool())
@@ -556,6 +461,7 @@ impl Tool for HotkeyTool {
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
                     from_zoom,
+                    native_pixels,
                     _mutation_lease.as_ref(),
                 )
                 .await
@@ -575,7 +481,7 @@ impl Tool for HotkeyTool {
         // window centre, so a keyboard-first session stays visible.
         if !coordinate_focus {
             let element_center = match element_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
+                Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
                         guard.as_ptr() as crate::ax::bindings::AXUIElementRef
                     )
@@ -609,7 +515,7 @@ impl Tool for HotkeyTool {
             prior_front,
             "hotkey.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     match (fg, coordinate_focus, window_id, element_ptr) {
@@ -685,20 +591,10 @@ impl Tool for HotkeyTool {
                 } else {
                     ""
                 };
-                if let Some(item) = disabled_menu_item {
-                    return disabled_menu_shortcut_result(
-                        &key_display,
-                        pid,
-                        &item,
-                        &changes.result_suffix(),
-                    );
-                }
                 let chromium_embedder = !fg
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let structured = delivered_structured(fg, chromium_embedder);
                 let note = if structured.get("escalation").is_some() {
                     format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
@@ -719,15 +615,6 @@ impl Tool for HotkeyTool {
     }
 }
 
-fn menu_allows_key_fallback(result: &ToolResult) -> bool {
-    result.is_error == Some(true)
-        && result
-            .structured_content
-            .as_ref()
-            .and_then(|v| v["code"].as_str())
-            == Some("background_unavailable")
-}
-
 fn delivered_structured(foreground: bool, chromium_embedder: bool) -> Value {
     let mut structured = serde_json::json!({
         "path": if foreground { "key_events_fg" } else { "key_events" },
@@ -740,30 +627,6 @@ fn delivered_structured(foreground: bool, chromium_embedder: bool) -> Value {
         structured["escalation"] = escalation;
     }
     structured
-}
-
-/// Keys sent for a shortcut whose menu item macOS keeps disabled while the
-/// app is in the background. Background key events never run a menu key
-/// equivalent, so a background `cmd+w` to Terminal (whose Close Window is
-/// disabled behind another app) closed nothing and used to read as pressed.
-fn disabled_menu_shortcut_result(
-    key_display: &str,
-    pid: i32,
-    item: &str,
-    window_changes: &str,
-) -> ToolResult {
-    ToolResult::text(format!(
-        "Sent {key_display} to pid {pid}, but its menu item {item} is disabled while the app \
-         is in the background, and keys sent in the background cannot run a menu command, so \
-         it most likely did nothing. Use a control in the window, or another enabled menu \
-         item.{window_changes}"
-    ))
-    .with_structured(serde_json::json!({
-        "path": "key_events",
-        "verified": false,
-        "effect": "suspected_noop",
-        "code": "menu_item_disabled_in_background",
-    }))
 }
 
 #[cfg(test)]
@@ -783,46 +646,6 @@ mod tests {
         ] {
             assert!(description.contains(phrase), "missing disclosure: {phrase}");
         }
-    }
-
-    #[test]
-    fn menu_safety_refusals_do_not_fall_back_to_keys() {
-        for code in [
-            "window_not_key",
-            "background_unavailable",
-            "automation_consent_required",
-        ] {
-            let result =
-                ToolResult::error("refused").with_structured(serde_json::json!({ "code": code }));
-            assert_eq!(
-                menu_allows_key_fallback(&result),
-                code == "background_unavailable"
-            );
-        }
-        assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
-        assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
-    }
-
-    #[test]
-    fn keys_sent_for_a_disabled_menu_shortcut_report_a_likely_no_op() {
-        let result = disabled_menu_shortcut_result(
-            "cmd+w",
-            42,
-            "Shell > Close Window",
-            "\n\n🪟 It opened new window(s): x.",
-        );
-        assert_ne!(result.is_error, Some(true), "the keys were sent");
-        let structured = result.structured_content.as_ref().unwrap();
-        assert_eq!(structured["effect"], "suspected_noop");
-        assert_eq!(structured["code"], "menu_item_disabled_in_background");
-        let text = format!("{:?}", result.content);
-        assert!(
-            text.contains("Shell > Close Window is disabled while the app is in the background")
-        );
-        assert!(
-            text.contains("another enabled menu item.\\n\\n🪟 It opened"),
-            "{text}"
-        );
     }
 
     #[test]

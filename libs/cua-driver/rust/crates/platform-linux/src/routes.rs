@@ -12,6 +12,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::desktop::{Compositor, Desktop};
+use cua_driver_core::image_utils::CapturedImage;
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -51,9 +52,12 @@ pub(crate) fn first_route<R: Copy, T>(
 pub(crate) trait LinuxCapture {
     /// The whole desktop as PNG bytes.
     fn capture_display(&self) -> anyhow::Result<Vec<u8>>;
-    /// One window as PNG bytes. On Wayland, `pid` lets a compositor tie the
+    /// One window. On Wayland, `pid` lets a compositor tie the
     /// capture to the process that owns `xid`.
-    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>>;
+    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage>;
+    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+        self.capture_window_image(xid, pid)?.into_png()
+    }
 }
 
 /// Keyboard input into the focused surface. The caller has already
@@ -65,6 +69,33 @@ pub(crate) trait LinuxKeyboard {
     fn press_key(&self, window: Option<u64>, key: &str) -> anyhow::Result<()>;
     /// A chord of modifiers and one final key.
     fn hotkey(&self, window: Option<u64>, keys: &[String]) -> anyhow::Result<()>;
+}
+
+/// The agent-cursor overlay.
+pub(crate) trait LinuxOverlay {
+    /// Hand `msg` to this desktop's overlay renderer. Returns whether a
+    /// renderer that reports arrivals accepted it.
+    fn dispatch(&self, msg: &cursor_overlay::OverlayMsg) -> bool;
+}
+
+/// Reading the real pointer position.
+pub(crate) trait LinuxCursorReadout {
+    /// The pointer position in the desktop frame, or the Wayland stand-in.
+    /// An error is the whole message for the caller.
+    fn cursor_position(&self) -> anyhow::Result<CursorReadout>;
+}
+
+/// What a cursor readout found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorReadout {
+    /// The compositor reported the real pointer.
+    Compositor(i32, i32),
+    /// The X server reported the real pointer.
+    X11(i32, i32),
+    /// Native Wayland lets no client read the real pointer. This is the last
+    /// position this process synthesized, in the desktop frame, or `None`
+    /// before its first move.
+    Unsupported { last_synthetic: Option<(i32, i32)> },
 }
 
 /// A display capture route. The bodies are in `wayland/mod.rs`.
@@ -133,6 +164,28 @@ pub(crate) enum KeyboardRoute {
     Wtype,
 }
 
+/// An overlay route. The bodies are in `overlay.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayRoute {
+    /// The X11 owner thread's full-root override-redirect window. Terminal.
+    X11Owner,
+    /// One native Wayland backend. Applies only when it is the backend the
+    /// session probed once; then terminal.
+    Wayland(crate::overlay::WaylandOverlayBackend),
+}
+
+/// A cursor readout route. The bodies are in `wayland/mod.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorReadoutRoute {
+    /// Hyprland's pointer over IPC, in the desktop frame. Terminal.
+    Hyprland,
+    /// [`CursorReadout::Unsupported`]: the last synthesized position.
+    /// Terminal.
+    LastSynthetic,
+    /// XQueryPointer on the root window.
+    X11,
+}
+
 /// The display capture routes for `desktop`, in the order they are tried.
 pub(crate) fn display_routes(desktop: Desktop) -> Vec<DisplayRoute> {
     use DisplayRoute::*;
@@ -187,12 +240,115 @@ pub(crate) fn keyboard_routes(desktop: Desktop) -> Vec<KeyboardRoute> {
     }
 }
 
+/// Pointer input at desktop-frame points (`scope: "desktop"`). Window-targeted
+/// pointer input still chooses its route in each tool.
+#[cfg(target_os = "linux")]
+pub(crate) trait LinuxPointer {
+    /// `count` presses of `button` at `at`. Only X11 carries `modifiers`: the
+    /// callers refuse modified clicks on native Wayland first.
+    fn click_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+        count: usize,
+        button: u8,
+        modifiers: &[&str],
+    ) -> anyhow::Result<()>;
+    /// Wayland sends `ticks` wheel ticks, X11 `amount` wheel buttons.
+    fn scroll_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+        direction: &str,
+        ticks: u32,
+        amount: usize,
+    ) -> anyhow::Result<()>;
+    fn drag_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        drag: DesktopDrag<'_>,
+    ) -> anyhow::Result<()>;
+    fn move_cursor_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport>;
+}
+
+/// One desktop-frame drag.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DesktopDrag<'a> {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub steps: usize,
+    pub duration_ms: u64,
+    pub button: u8,
+    /// Only X11 carries modifiers, as for [`LinuxPointer::click_desktop`].
+    pub modifiers: &'a [&'a str],
+}
+
+/// A desktop pointer route. The bodies are in `wayland/mod.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DesktopPointerRoute {
+    /// The nested cua-compositor's control socket, while `CUA_INJECT_SOCKET`
+    /// is set. Clicks and scrolls only; terminal.
+    Injected,
+    /// zwlr_virtual_pointer_v1. A compositor without it passes on to libei,
+    /// except under niri, which refuses.
+    VirtualPointer,
+    /// libei through its EIS socket or the portal (`portal-input` builds).
+    Libei,
+    /// XTest on the root window.
+    X11,
+}
+
+/// The desktop pointer routes for `desktop`, in the order they are tried.
+/// XWayland takes the X11 route.
+pub(crate) fn desktop_pointer_routes(desktop: Desktop) -> Vec<DesktopPointerRoute> {
+    use DesktopPointerRoute::*;
+    match desktop {
+        Desktop::X11 | Desktop::XWayland(_) => vec![X11],
+        Desktop::Wayland(_) if cfg!(feature = "portal-input") => {
+            vec![Injected, VirtualPointer, Libei]
+        }
+        Desktop::Wayland(_) => vec![Injected, VirtualPointer],
+    }
+}
+
+/// The overlay routes for `desktop`, in the order they are tried. XWayland
+/// has none: the full-root X11 window would cover the Wayland desktop in
+/// black, and the native backends need the Wayland opt-in.
+pub(crate) fn overlay_routes(desktop: Desktop) -> Vec<OverlayRoute> {
+    use crate::overlay::WaylandOverlayBackend::*;
+    match desktop {
+        Desktop::X11 => vec![OverlayRoute::X11Owner],
+        Desktop::XWayland(_) => Vec::new(),
+        Desktop::Wayland(_) => [SemanticShellHelper, LayerShell, LegacyShellHelper]
+            .map(OverlayRoute::Wayland)
+            .to_vec(),
+    }
+}
+
+/// The cursor readout routes for `desktop`, in the order they are tried.
+/// XWayland reads the pointer through X11.
+pub(crate) fn cursor_readout_routes(desktop: Desktop) -> Vec<CursorReadoutRoute> {
+    use CursorReadoutRoute::*;
+    match desktop {
+        Desktop::X11 | Desktop::XWayland(_) => vec![X11],
+        Desktop::Wayland(Compositor::Hyprland) => vec![Hyprland],
+        Desktop::Wayland(_) => vec![LastSynthetic],
+    }
+}
+
 /// Every capability's routes for one desktop.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LinuxRoutes {
     display_capture: Vec<DisplayRoute>,
     window_capture: Vec<WindowRoute>,
     keyboard: Vec<KeyboardRoute>,
+    desktop_pointer: Vec<DesktopPointerRoute>,
+    overlay: Vec<OverlayRoute>,
+    cursor_readout: Vec<CursorReadoutRoute>,
 }
 
 impl LinuxRoutes {
@@ -201,6 +357,9 @@ impl LinuxRoutes {
             display_capture: display_routes(desktop),
             window_capture: window_routes(desktop),
             keyboard: keyboard_routes(desktop),
+            desktop_pointer: desktop_pointer_routes(desktop),
+            overlay: overlay_routes(desktop),
+            cursor_readout: cursor_readout_routes(desktop),
         }
     }
 }
@@ -211,7 +370,7 @@ impl LinuxCapture for LinuxRoutes {
         first_route("display capture", &self.display_capture, DisplayRoute::run)
     }
 
-    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage> {
         first_route("window capture", &self.window_capture, |route| {
             route.run(xid, pid)
         })
@@ -236,6 +395,72 @@ impl LinuxKeyboard for LinuxRoutes {
         first_route("keyboard", &self.keyboard, |route| {
             route.hotkey(window, keys)
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxPointer for LinuxRoutes {
+    fn click_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+        count: usize,
+        button: u8,
+        modifiers: &[&str],
+    ) -> anyhow::Result<()> {
+        first_route("desktop pointer", &self.desktop_pointer, |route| {
+            route.click(space, at, count, button, modifiers)
+        })
+    }
+
+    fn scroll_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+        direction: &str,
+        ticks: u32,
+        amount: usize,
+    ) -> anyhow::Result<()> {
+        first_route("desktop pointer", &self.desktop_pointer, |route| {
+            route.scroll(space, at, direction, ticks, amount)
+        })
+    }
+
+    fn drag_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        drag: DesktopDrag<'_>,
+    ) -> anyhow::Result<()> {
+        first_route("desktop pointer", &self.desktop_pointer, |route| {
+            route.drag(space, drag)
+        })
+    }
+
+    fn move_cursor_desktop(
+        &self,
+        space: &crate::wayland::DesktopInputSpace,
+        at: (i32, i32),
+    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
+        first_route("desktop pointer", &self.desktop_pointer, |route| {
+            route.move_cursor(space, at)
+        })
+    }
+}
+
+impl LinuxOverlay for LinuxRoutes {
+    fn dispatch(&self, msg: &cursor_overlay::OverlayMsg) -> bool {
+        first_route("overlay", &self.overlay, |route| route.run(msg)).unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxCursorReadout for LinuxRoutes {
+    fn cursor_position(&self) -> anyhow::Result<CursorReadout> {
+        first_route(
+            "cursor readout",
+            &self.cursor_readout,
+            CursorReadoutRoute::read,
+        )
     }
 }
 
@@ -330,6 +555,36 @@ mod tests {
     }
 
     #[test]
+    fn x11_and_xwayland_point_through_xtest_only() {
+        let mut desktops = vec![Desktop::X11];
+        desktops.extend(COMPOSITORS.map(Desktop::XWayland));
+        for desktop in desktops {
+            assert_eq!(
+                desktop_pointer_routes(desktop),
+                [DesktopPointerRoute::X11],
+                "{desktop:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_points_through_the_injector_then_the_virtual_pointer_then_libei() {
+        use DesktopPointerRoute::*;
+        let expected: &[DesktopPointerRoute] = if cfg!(feature = "portal-input") {
+            &[Injected, VirtualPointer, Libei]
+        } else {
+            &[Injected, VirtualPointer]
+        };
+        for compositor in COMPOSITORS {
+            assert_eq!(
+                desktop_pointer_routes(Desktop::Wayland(compositor)),
+                expected,
+                "{compositor:?}"
+            );
+        }
+    }
+
+    #[test]
     fn keyboard_routes_end_in_wtype_on_every_desktop() {
         use KeyboardRoute::*;
         let table: [(Desktop, &[KeyboardRoute]); 9] = [
@@ -369,6 +624,45 @@ mod tests {
         ];
         for (desktop, routes) in table {
             assert_eq!(keyboard_routes(desktop), routes, "{desktop:?}");
+        }
+    }
+
+    #[test]
+    fn only_x11_and_native_wayland_draw_an_overlay() {
+        use crate::overlay::WaylandOverlayBackend::*;
+        assert_eq!(overlay_routes(Desktop::X11), [OverlayRoute::X11Owner]);
+        for compositor in COMPOSITORS {
+            assert_eq!(
+                overlay_routes(Desktop::XWayland(compositor)),
+                [],
+                "{compositor:?}"
+            );
+            assert_eq!(
+                overlay_routes(Desktop::Wayland(compositor)),
+                [SemanticShellHelper, LayerShell, LegacyShellHelper].map(OverlayRoute::Wayland),
+                "{compositor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_hyprland_reads_the_real_wayland_pointer() {
+        use CursorReadoutRoute::*;
+        let mut x11 = vec![Desktop::X11];
+        x11.extend(COMPOSITORS.map(Desktop::XWayland));
+        for desktop in x11 {
+            assert_eq!(cursor_readout_routes(desktop), [X11], "{desktop:?}");
+        }
+        assert_eq!(
+            cursor_readout_routes(Desktop::Wayland(Compositor::Hyprland)),
+            [Hyprland]
+        );
+        for compositor in [Compositor::Injected, Compositor::Niri, Compositor::Other] {
+            assert_eq!(
+                cursor_readout_routes(Desktop::Wayland(compositor)),
+                [LastSynthetic],
+                "{compositor:?}"
+            );
         }
     }
 
