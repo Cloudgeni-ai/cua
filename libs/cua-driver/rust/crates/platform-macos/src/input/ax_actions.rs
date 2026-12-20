@@ -12,8 +12,108 @@ fn is_selectable_container_role(role: &str) -> bool {
     matches!(role, "AXRow" | "AXCell" | "AXListItem" | "AXImage")
 }
 
+/// The accessibility reads and writes the nearest-container selection walk
+/// needs, so the walk itself can be checked against a fake tree.
+trait SelectionTree {
+    type Node;
+    fn role(&self, node: &Self::Node) -> String;
+    fn selected(&self, node: &Self::Node) -> Option<bool>;
+    /// Write `AXSelected = true`; whether macOS accepted the write.
+    fn select(&self, node: &Self::Node) -> bool;
+    fn parent(&self, node: &Self::Node) -> Option<Self::Node>;
+    /// Whether `list` takes its selection as `AXSelectedChildren`.
+    fn selects_children(&self, list: &Self::Node) -> bool;
+    /// Write `list`'s `AXSelectedChildren` as just `child`. The write's own
+    /// status is not reported: see `select_nearest`.
+    fn select_child(&self, list: &Self::Node, child: &Self::Node);
+    /// Whether `list`'s `AXSelectedChildren` now holds `child`.
+    fn child_selected(&self, list: &Self::Node, child: &Self::Node) -> bool;
+}
+
+/// The walk behind `select_nearest_container`: the role of the element it
+/// selected, or `None` when it selected nothing.
+///
+/// A list whose items report no `AXSelected` of their own (the column view of
+/// Finder and of the Open and Save panels: each column is an `AXList` of
+/// `AXGroup` items, each holding the item's name as an `AXTextField`) is
+/// selected through the list's `AXSelectedChildren`, as a click on the item
+/// would. AppKit can answer that write with an error
+/// (`kAXErrorAttributeUnsupported`) although it applied it, so only the
+/// read-back decides.
+fn select_nearest<T: SelectionTree>(tree: &T, start: T::Node) -> Option<String> {
+    let mut current = start;
+    let mut child: Option<T::Node> = None;
+    for _ in 0..MAX_SELECTION_ANCESTORS {
+        let role = tree.role(&current);
+        if is_selectable_container_role(&role)
+            && tree.selected(&current).is_some()
+            && tree.select(&current)
+            && tree.selected(&current) == Some(true)
+        {
+            return Some(role);
+        }
+        if role == "AXList" {
+            if let Some(item) = child.as_ref() {
+                if tree.selects_children(&current) {
+                    tree.select_child(&current, item);
+                    if tree.child_selected(&current, item) {
+                        return Some(role);
+                    }
+                }
+            }
+        }
+        let parent = tree.parent(&current)?;
+        child = Some(current);
+        current = parent;
+    }
+    None
+}
+
+/// A retained AX element, released when dropped.
+struct Retained(AXUIElementRef);
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0 as CFTypeRef) };
+    }
+}
+
+struct LiveTree;
+
+impl SelectionTree for LiveTree {
+    type Node = Retained;
+    fn role(&self, node: &Retained) -> String {
+        unsafe { copy_string_attr(node.0, "AXRole") }.unwrap_or_default()
+    }
+    fn selected(&self, node: &Retained) -> Option<bool> {
+        unsafe { copy_bool_attr(node.0, "AXSelected") }
+    }
+    fn select(&self, node: &Retained) -> bool {
+        unsafe { set_bool_attr_true(node.0, "AXSelected") == kAXErrorSuccess }
+    }
+    fn parent(&self, node: &Retained) -> Option<Retained> {
+        unsafe { copy_element_attr(node.0, "AXParent") }.map(Retained)
+    }
+    fn selects_children(&self, list: &Retained) -> bool {
+        unsafe { is_attribute_settable(list.0, "AXSelectedChildren") }
+    }
+    fn select_child(&self, list: &Retained, child: &Retained) {
+        unsafe { set_element_array_attr(list.0, "AXSelectedChildren", &[child.0]) };
+    }
+    fn child_selected(&self, list: &Retained, child: &Retained) -> bool {
+        let selected = unsafe { copy_element_array_attr(list.0, "AXSelectedChildren") };
+        let found = selected
+            .iter()
+            .any(|item| unsafe { CFEqual(*item as CFTypeRef, child.0 as CFTypeRef) } != 0);
+        for item in selected {
+            unsafe { CFRelease(item as CFTypeRef) };
+        }
+        found
+    }
+}
+
 /// Select the nearest list-like element at or above `element_ptr` and confirm
-/// the write through `AXSelected` read-back.
+/// the write through `AXSelected` (or the list's `AXSelectedChildren`) read-back.
 ///
 /// Finder and other AppKit collection views commonly expose an item's label as
 /// an actionable child (`AXTextField`) while the selectable object is its
@@ -27,38 +127,17 @@ fn is_selectable_container_role(role: &str) -> bool {
 /// row-like containers. The fallback remains bounded and requires a successful
 /// `AXSelected=true` read-back, so an arbitrary failed image/button press cannot
 /// become a claimed success.
+///
+/// Column views expose no selectable row: the item's `AXGroup` is selected
+/// through its parent `AXList` (see `select_nearest`), confirmed the same way.
 pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
-    let mut current = element_ptr as AXUIElementRef;
-    let mut owns_current = false;
-
-    for _ in 0..MAX_SELECTION_ANCESTORS {
-        let role = unsafe { copy_string_attr(current, "AXRole") }.unwrap_or_default();
-        if is_selectable_container_role(&role)
-            && unsafe { copy_bool_attr(current, "AXSelected") }.is_some()
-        {
-            let err = unsafe { set_bool_attr_true(current, "AXSelected") };
-            if err == kAXErrorSuccess
-                && unsafe { copy_bool_attr(current, "AXSelected") } == Some(true)
-            {
-                if owns_current {
-                    unsafe { CFRelease(current as CFTypeRef) };
-                }
-                return Some(role);
-            }
-        }
-
-        let parent = unsafe { copy_element_attr(current, "AXParent") };
-        if owns_current {
-            unsafe { CFRelease(current as CFTypeRef) };
-        }
-        current = parent?;
-        owns_current = true;
+    let start = element_ptr as AXUIElementRef;
+    if start.is_null() {
+        return None;
     }
-
-    if owns_current {
-        unsafe { CFRelease(current as CFTypeRef) };
-    }
-    None
+    // The caller keeps its own reference; the walk holds one of its own.
+    unsafe { CFRetain(start as CFTypeRef) };
+    select_nearest(&LiveTree, Retained(start))
 }
 
 /// Read the selection state of the nearest collection-like element without
@@ -436,5 +515,140 @@ mod tests {
         for role in ["AXButton", "AXTextField", "AXWindow", "AXOutline"] {
             assert!(!is_selectable_container_role(role), "{role}");
         }
+    }
+
+    /// A fake accessibility tree: each node's role, parent, `AXSelected`, and
+    /// for a list, whether it takes `AXSelectedChildren` and what it holds.
+    #[derive(Default)]
+    struct FakeTree {
+        roles: Vec<&'static str>,
+        parents: Vec<Option<usize>>,
+        selected: std::cell::RefCell<Vec<Option<bool>>>,
+        /// `AXSelected` writes the node ignores (it reads back unchanged).
+        ignores_select: Vec<bool>,
+        selects_children: Vec<bool>,
+        /// The list applies the write, as AppKit does, whatever status it returns.
+        applies_child_writes: Vec<bool>,
+        selected_children: std::cell::RefCell<Vec<Vec<usize>>>,
+        child_writes: std::cell::RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl FakeTree {
+        fn node(&mut self, role: &'static str, parent: Option<usize>) -> usize {
+            self.roles.push(role);
+            self.parents.push(parent);
+            self.selected.get_mut().push(None);
+            self.ignores_select.push(false);
+            self.selects_children.push(false);
+            self.applies_child_writes.push(true);
+            self.selected_children.get_mut().push(vec![]);
+            self.roles.len() - 1
+        }
+
+        /// An Open panel column: AXList > AXGroup > AXTextField, the item
+        /// reporting no AXSelected. Returns (list, group, name).
+        fn column(&mut self) -> (usize, usize, usize) {
+            let browser = self.node("AXBrowser", None);
+            let list = self.node("AXList", Some(browser));
+            self.selects_children[list] = true;
+            let group = self.node("AXGroup", Some(list));
+            self.node("AXImage", Some(group));
+            let name = self.node("AXTextField", Some(group));
+            (list, group, name)
+        }
+    }
+
+    impl SelectionTree for FakeTree {
+        type Node = usize;
+        fn role(&self, node: &usize) -> String {
+            self.roles[*node].to_owned()
+        }
+        fn selected(&self, node: &usize) -> Option<bool> {
+            self.selected.borrow()[*node]
+        }
+        fn select(&self, node: &usize) -> bool {
+            if !self.ignores_select[*node] {
+                self.selected.borrow_mut()[*node] = Some(true);
+            }
+            true
+        }
+        fn parent(&self, node: &usize) -> Option<usize> {
+            self.parents[*node]
+        }
+        fn selects_children(&self, list: &usize) -> bool {
+            self.selects_children[*list]
+        }
+        fn select_child(&self, list: &usize, child: &usize) {
+            self.child_writes.borrow_mut().push((*list, *child));
+            if self.applies_child_writes[*list] {
+                self.selected_children.borrow_mut()[*list] = vec![*child];
+            }
+        }
+        fn child_selected(&self, list: &usize, child: &usize) -> bool {
+            self.selected_children.borrow()[*list].contains(child)
+        }
+    }
+
+    #[test]
+    fn a_column_view_item_is_selected_through_its_list() {
+        let mut tree = FakeTree::default();
+        let (list, group, name) = tree.column();
+        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXList"));
+        assert_eq!(tree.selected_children.borrow()[list], vec![group]);
+        assert_eq!(*tree.child_writes.borrow(), vec![(list, group)]);
+    }
+
+    #[test]
+    fn a_list_write_that_does_not_read_back_selects_nothing() {
+        let mut tree = FakeTree::default();
+        let (list, _, name) = tree.column();
+        tree.applies_child_writes[list] = false;
+        assert_eq!(select_nearest(&tree, name), None);
+        // A list that does not take its selection as AXSelectedChildren is
+        // not written at all.
+        let mut tree = FakeTree::default();
+        let (list, _, name) = tree.column();
+        tree.selects_children[list] = false;
+        assert_eq!(select_nearest(&tree, name), None);
+        assert!(tree.child_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_row_that_reports_selection_is_selected_before_any_list() {
+        // List view (AXRow > AXCell > AXTextField): the row that reports
+        // AXSelected is selected, and a list above it stays untouched.
+        let mut tree = FakeTree::default();
+        let list = tree.node("AXList", None);
+        tree.selects_children[list] = true;
+        let row = tree.node("AXRow", Some(list));
+        tree.selected.get_mut()[row] = Some(false);
+        let cell = tree.node("AXCell", Some(row));
+        let name = tree.node("AXTextField", Some(cell));
+        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXRow"));
+        assert_eq!(tree.selected.borrow()[row], Some(true));
+        assert!(tree.child_writes.borrow().is_empty());
+        // A row that ignores the write falls through to its list.
+        let mut tree = FakeTree::default();
+        let list = tree.node("AXList", None);
+        tree.selects_children[list] = true;
+        let row = tree.node("AXRow", Some(list));
+        tree.selected.get_mut()[row] = Some(false);
+        tree.ignores_select[row] = true;
+        let name = tree.node("AXTextField", Some(row));
+        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXList"));
+        assert_eq!(tree.selected_children.borrow()[list], vec![row]);
+    }
+
+    #[test]
+    fn the_walk_stays_within_its_ancestor_bound() {
+        let mut tree = FakeTree::default();
+        let list = tree.node("AXList", None);
+        tree.selects_children[list] = true;
+        let mut node = tree.node("AXGroup", Some(list));
+        for _ in 0..MAX_SELECTION_ANCESTORS {
+            node = tree.node("AXGroup", Some(node));
+        }
+        assert_eq!(select_nearest(&tree, node), None);
+        assert!(tree.child_writes.borrow().is_empty());
     }
 }
