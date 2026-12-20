@@ -352,54 +352,78 @@ impl Tool for GetWindowStateTool {
         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
 
         // A model-facing read lists the menu bar's top-level titles only; a
-        // query or full_output walks every menu as before.
+        // query or full_output walks every menu as before, except a batch
+        // lookup that is not after a menu item.
         let collapse_menus = query.as_deref().is_none_or(|q| q.trim().is_empty())
-            && !view.full_output
-            && !observation_only;
-        // Start the screenshot grab before the tree walk so the two overlap:
-        // ScreenCaptureKit and the accessibility walk use independent system
-        // services, and the read otherwise pays for them one after the other.
-        let prefetched_capture = prefetch_capture(should_capture, want_tree, move || {
-            crate::capture::screenshot_window_image(window_id)
-        });
-        let (tree_result, prepared_snapshot) = if want_tree {
-            let q = query.clone();
-            // `timeout_ms` bounds the walk itself: it returns the partial tree
-            // when the budget runs out. The outer deadline is only a backstop
-            // for an AX call that ignores the per-element messaging timeout
-            // (dropping a spawn_blocking JoinHandle cannot cancel it).
-            let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
-                    crate::ax::tree::walk_tree_budgeted(
-                        pid,
-                        Some(window_id),
-                        q.as_deref(),
-                        max_depth,
-                        cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
-                    )
-                });
-                let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
-                (tree, payload)
+            && ((!view.full_output && !observation_only)
+                || cua_driver_core::window_state_view::menu_bar_collapsed());
+        // The first read of a process after an action on it waits until the
+        // changes the action set off are over, so it shows the action's
+        // result rather than the screen before it (see `ax::activity`).
+        // Steps of a batch have their own waits; trusted observation-only
+        // reads (previews, verification) never wait.
+        let mut settle = if observation_only || cua_driver_core::step_pacing::in_batch() {
+            None
+        } else {
+            crate::ax::activity::settle_before_read(pid, window_id).await
+        };
+        let (prefetched_capture, tree_result, prepared_snapshot) = loop {
+            let walk_started = std::time::Instant::now();
+            // Start the screenshot grab before the tree walk so the two
+            // overlap: ScreenCaptureKit and the accessibility walk use
+            // independent system services, and the read otherwise pays for
+            // them one after the other.
+            let prefetched_capture = prefetch_capture(should_capture, want_tree, move || {
+                crate::capture::screenshot_window_image(window_id)
             });
-            // A launching app is waited on for up to `timeout_ms` before the
-            // walk's own `timeout_ms` starts (see `ax::launch`).
-            let backstop =
-                std::time::Duration::from_millis(timeout_ms) * 2 + AX_WALK_BACKSTOP_GRACE;
-            match tokio::time::timeout(backstop, walk_future).await {
-                Ok(Ok((tree, payload))) => (Some(tree), Some(payload)),
-                Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
-                Err(_elapsed) => {
-                    return ToolResult::error(format!(
-                        "AX tree walk for pid={pid} did not return within {} s: an \
-                         accessibility call stopped answering past the {timeout_ms} ms \
-                         timeout_ms budget. Retry, or act by pixel (x,y) off a \
-                         screenshot-only get_window_state (include_accessibility_tree:false).",
-                        backstop.as_secs()
-                    ));
+            let (tree_result, prepared_snapshot) = if want_tree {
+                let q = query.clone();
+                // `timeout_ms` bounds the walk itself: it returns the partial
+                // tree when the budget runs out. The outer deadline is only a
+                // backstop for an AX call that ignores the per-element
+                // messaging timeout (dropping a spawn_blocking JoinHandle
+                // cannot cancel it).
+                let walk_future = tokio::task::spawn_blocking(move || {
+                    let tree = crate::ax::tree::with_menus_collapsed(collapse_menus, || {
+                        crate::ax::tree::walk_tree_budgeted(
+                            pid,
+                            Some(window_id),
+                            q.as_deref(),
+                            max_depth,
+                            cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                        )
+                    });
+                    let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
+                    (tree, payload)
+                });
+                // A launching app is waited on for up to `timeout_ms` before
+                // the walk's own `timeout_ms` starts (see `ax::launch`).
+                let backstop =
+                    std::time::Duration::from_millis(timeout_ms) * 2 + AX_WALK_BACKSTOP_GRACE;
+                match tokio::time::timeout(backstop, walk_future).await {
+                    Ok(Ok((tree, payload))) => (Some(tree), Some(payload)),
+                    Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
+                    Err(_elapsed) => {
+                        return ToolResult::error(format!(
+                            "AX tree walk for pid={pid} did not return within {} s: an \
+                             accessibility call stopped answering past the {timeout_ms} ms \
+                             timeout_ms budget. Retry, or act by pixel (x,y) off a \
+                             screenshot-only get_window_state (include_accessibility_tree:false).",
+                            backstop.as_secs()
+                        ));
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            // A window that changed while it was read may show the change
+            // half way: read it again once the change is over.
+            if let Some(read) = settle.as_mut() {
+                if read.read_again(walk_started).await {
+                    continue;
                 }
             }
-        } else {
-            (None, None)
+            break (prefetched_capture, tree_result, prepared_snapshot);
         };
 
         // The window can close, or its CGWindow can be re-parented onto another
@@ -414,8 +438,11 @@ impl Tool for GetWindowStateTool {
         // `window_scope` is None only when no window_id was requested, which
         // this tool never does — so treat that as resolved.
         let scope_matched = window_scope.as_ref().is_none_or(|s| s.is_matched());
+        // An app that did not answer in time said nothing about its window:
+        // the earlier snapshot, and the element_tokens taken from it, stay.
+        let unanswered = matches!(window_scope, Some(crate::ax::WindowScope::Unanswered));
 
-        let removed = (!scope_matched && !observation_only)
+        let removed = (!scope_matched && !unanswered && !observation_only)
             .then(|| {
                 self.state
                     .snapshots
@@ -734,6 +761,14 @@ impl Tool for GetWindowStateTool {
                 Use `max_elements` / `max_depth` to bound the \
                 AX walk on apps with very large trees."
         });
+        if let Some(report) = settle.as_ref().map(|read| read.report()) {
+            structured["settle"] = serde_json::json!({
+                "state": report.settle.as_str(),
+                "waited_ms": report.waited.as_millis() as u64,
+                "changes": report.changes,
+                "reads": report.reads,
+            });
+        }
         if query.is_some() {
             structured["filtered_element_count"] = serde_json::json!(filtered_element_count);
         }
@@ -755,6 +790,13 @@ impl Tool for GetWindowStateTool {
         if let Some(sid) = snapshot_id {
             structured["snapshot_id"] =
                 serde_json::json!(cua_driver_core::element_token::format_snapshot_id(sid));
+        }
+        // Chromium performs AXPress on any node of a page as a click, but in
+        // the accessibility mode CUA enables it lists the action on none of
+        // them; `click` takes the press there anyway. Additive, so a consumer
+        // can offer a press on a page's controls by their role.
+        if crate::ax::enablement::chromium_app(pid) {
+            structured["web_content_takes_press"] = serde_json::json!(true);
         }
         let invalidated: Vec<String> = removed
             .into_iter()
@@ -881,6 +923,21 @@ impl Tool for GetWindowStateTool {
                                app settles, or act with delivery_mode:\"foreground\"."
                 });
             }
+            Degradation::AxAppUnresponsive => {
+                structured["degraded"] = serde_json::json!(true);
+                structured["degraded_reason"] = serde_json::json!(format!(
+                    "ax_app_unresponsive: pid {pid} did not answer accessibility within the \
+                     {timeout_ms} ms timeout_ms budget (an app busy on its main thread does \
+                     this, for example while it shows a menu), so no tree was read. The \
+                     screenshot is current, and element_tokens of the window's last snapshot \
+                     stay valid."
+                ));
+                structured["escalation"] = serde_json::json!({
+                    "recommended": "retry",
+                    "reason": "re-snapshot in a moment; element_tokens of the last snapshot \
+                               stay usable meanwhile."
+                });
+            }
         }
         // Additive read-only `background_input` capability section (macOS
         // background input v1): the same fresh facts that gate every
@@ -888,8 +945,9 @@ impl Tool for GetWindowStateTool {
         // before acting. Every action still revalidates — this is advisory,
         // not a promise. Old consumers ignore the extra field.
         // A display-only frame cannot ground input, so skip the input probe:
-        // previews poll several times a second.
-        if !display_only {
+        // previews poll several times a second. An app that did not answer
+        // the read would not answer the probe either.
+        if !display_only && !unanswered {
             let capture_available = screenshot_dims.is_some();
             let report = tokio::task::spawn_blocking(move || {
                 let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, None);
@@ -1057,7 +1115,7 @@ fn window_scope_refusal(
     use crate::ax::WindowScope;
     match scope {
         // Resolved, or resolvable-as-degraded — the caller gets a response.
-        WindowScope::Matched | WindowScope::AxUnresolved { .. } => None,
+        WindowScope::Matched | WindowScope::AxUnresolved { .. } | WindowScope::Unanswered => None,
         WindowScope::NotFound => Some(
             ToolResult::error(format!(
                 "window_id {window_id} is not a live window (closed, or the id is stale). \
@@ -1120,6 +1178,10 @@ enum Degradation {
     /// lock). macOS then reports no AXWindows for any app, so an empty or
     /// unresolved tree has this cause rather than the app's own state.
     ScreenLocked,
+    /// The app did not answer accessibility within the caller's budget (busy
+    /// main thread, such as an open menu's tracking loop), so nothing was
+    /// read; the window's earlier snapshot stays valid.
+    AxAppUnresponsive,
 }
 
 /// Name the locked screen as the cause of an empty or unresolved tree.
@@ -1144,6 +1206,9 @@ fn degradation_for(
 ) -> Degradation {
     if !walk_attempted {
         return Degradation::None;
+    }
+    if let Some(crate::ax::WindowScope::Unanswered) = scope {
+        return Degradation::AxAppUnresponsive;
     }
     if let Some(crate::ax::WindowScope::AxUnresolved {
         ax_window_count,
@@ -1454,6 +1519,20 @@ mod window_scope_contract_tests {
             )
             .is_none(),
             "a live same-pid window degrades; it does not error"
+        );
+        assert!(
+            window_scope_refusal(800, 11, &WindowScope::Unanswered).is_none(),
+            "an app that did not answer in time degrades; it does not error"
+        );
+    }
+
+    /// An app that let the read run out of time (busy in a menu's tracking
+    /// loop) is reported as unresponsive, not as a window it cannot place.
+    #[test]
+    fn an_unanswered_read_degrades_as_app_unresponsive() {
+        assert_eq!(
+            degradation_for(true, 0, Some(&WindowScope::Unanswered), false),
+            Degradation::AxAppUnresponsive
         );
     }
 

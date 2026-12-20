@@ -37,6 +37,14 @@ pub enum WindowScope {
         ax_window_count: usize,
         ax_windows_error: Option<crate::ax::bindings::AXError>,
     },
+    /// The CGWindowID exists under the requested pid, but the application did
+    /// not answer accessibility in time to say which of its elements is the
+    /// window: an app whose main thread is busy (an open menu's tracking loop,
+    /// a long computation) leaves every request to its messaging timeout.
+    /// Nothing is walked, as for [`WindowScope::AxUnresolved`], but nothing is
+    /// known to be wrong with the window either, so its earlier snapshot is
+    /// kept and the read reports that it ran out of time.
+    Unanswered,
 }
 
 impl WindowScope {
@@ -62,6 +70,9 @@ pub struct TopLevelCandidate {
     /// `_AXUIElementGetWindow` result, when the SPI resolved one. Only read
     /// for `AXWindow` and `AXSheet` roles.
     pub ax_window_id: Option<u32>,
+    /// Not asked anything: the window lookup ran out of time before reaching
+    /// it. Its role is unknown, so it may be another window; never walked.
+    pub unread: bool,
 }
 
 impl TopLevelCandidate {
@@ -71,6 +82,15 @@ impl TopLevelCandidate {
             subrole: None,
             identifier: None,
             ax_window_id,
+            unread: false,
+        }
+    }
+
+    /// A top-level child the window lookup had no time left to ask about.
+    pub fn unread() -> Self {
+        Self {
+            unread: true,
+            ..Self::new("", None)
         }
     }
 
@@ -183,7 +203,8 @@ where
         .iter()
         .enumerate()
         .filter(|(i, c)| {
-            (c.role != "AXWindow" || matched.contains(i))
+            !c.unread
+                && (c.role != "AXWindow" || matched.contains(i))
                 && !(dialog_scope && c.role == "AXMenuBar")
         })
         .map(|(i, _)| i)
@@ -194,9 +215,70 @@ where
     }
 }
 
+/// The app's focused window when it is a sheet, reduced to what decides
+/// whether a walk of the requested window must add it.
+///
+/// AppKit lists a sheet among the `AXChildren` of the window it is attached
+/// to, so walking that window reads the sheet. A window class that filters
+/// its own `AXChildren` (Firefox keeps only its own web-content elements and
+/// the title-bar buttons) drops the sheet, and sheets are never in
+/// `AXWindows`, so an Open panel shown on such a window could not be read at
+/// all: not through the window, and not on its own window id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusedSheet {
+    /// The window the sheet is attached to (its `AXParent` chain), when that
+    /// is a window other than the sheet's own.
+    pub owner: Option<u32>,
+    /// Whether that window's `AXChildren` list the sheet already.
+    pub listed_by_owner: bool,
+}
+
+/// Whether a walk scoped to `requested` adds `sheet` beside the window: only a
+/// sheet attached to that very window, and only when the window's own children
+/// leave it out (otherwise it is walked there, and adding it would read it
+/// twice). A sheet on another window of the app is never added.
+pub fn adds_focused_sheet(sheet: FocusedSheet, requested: u32) -> bool {
+    sheet.owner == Some(requested) && !sheet.listed_by_owner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Firefox's Open panel: a sheet on the requested window that the
+    /// window's children leave out is walked with it.
+    #[test]
+    fn a_sheet_its_window_leaves_out_is_added() {
+        let sheet = FocusedSheet {
+            owner: Some(22),
+            listed_by_owner: false,
+        };
+        assert!(adds_focused_sheet(sheet, 22));
+    }
+
+    /// AppKit lists the sheet under its window: reading it again would show
+    /// every control twice.
+    #[test]
+    fn a_sheet_its_window_lists_is_not_added_twice() {
+        let sheet = FocusedSheet {
+            owner: Some(22),
+            listed_by_owner: true,
+        };
+        assert!(!adds_focused_sheet(sheet, 22));
+    }
+
+    /// A sheet on another window of the app, or one whose window is not
+    /// proven, never lands in this window's snapshot.
+    #[test]
+    fn a_sheet_on_another_or_unknown_window_is_not_added() {
+        for owner in [Some(11), None] {
+            let sheet = FocusedSheet {
+                owner,
+                listed_by_owner: false,
+            };
+            assert!(!adds_focused_sheet(sheet, 22), "owner {owner:?}");
+        }
+    }
 
     fn panel_service_owner() -> WindowOwner {
         WindowOwner::ForeignPid {
@@ -222,6 +304,22 @@ mod tests {
         let d = decide_window_scope(&candidates, 22, None, never_called);
         assert_eq!(d.scope, WindowScope::Matched);
         assert_eq!(d.walk, vec![0, 2], "menu bar + requested window only");
+    }
+
+    /// Top-level children the window lookup had no time to ask about may be
+    /// other windows: the walk leaves them out rather than reading them as
+    /// this window's non-window children.
+    #[test]
+    fn unasked_top_level_children_are_not_walked() {
+        let candidates = [
+            TopLevelCandidate::new("AXMenuBar", None),
+            TopLevelCandidate::new("AXWindow", Some(22)),
+            TopLevelCandidate::unread(),
+            TopLevelCandidate::unread(),
+        ];
+        let d = decide_window_scope(&candidates, 22, None, never_called);
+        assert_eq!(d.scope, WindowScope::Matched);
+        assert_eq!(d.walk, vec![0, 1]);
     }
 
     #[test]

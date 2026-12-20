@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GW_OWNER,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -125,6 +125,56 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether DWM reports `hwnd` as cloaked: user32 calls it visible, but DWM
+/// draws none of it on this screen. A window on another virtual desktop, a
+/// suspended Store app's frame and a Store app's own content window are
+/// cloaked. Unlike [`window_is_cloaked`], a failed read is not cloaked, so an
+/// ordinary window whose attribute cannot be read stays listed and shown.
+pub(crate) fn is_cloaked(hwnd: u64) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+/// The window class of a Store (UWP) app's own content window. The person
+/// sees it only inside its `ApplicationFrameWindow`, which DWM composes it
+/// into; while it is hosted there, the content window itself is cloaked and
+/// keeps a stale position of its own.
+const STORE_APP_CONTENT_CLASS: &str = "Windows.UI.Core.CoreWindow";
+
+/// How one top-level window from `EnumWindows` is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// Not a window a person sees or works in.
+    Omitted,
+    Listed {
+        is_on_screen: bool,
+    },
+}
+
+/// A cloaked Store app content window is left out: its frame lists the same
+/// app at the place the person sees it, with the same controls, while the
+/// content window's own position is stale, so a capture or click there lands
+/// on whatever else is on the screen at that place. Any other cloaked window
+/// (on another virtual desktop, a suspended app's frame) stays addressable
+/// but is not on screen, like a minimized one.
+fn listing(class: &str, cloaked: bool, minimized: bool) -> Listing {
+    if cloaked && class == STORE_APP_CONTENT_CLASS {
+        return Listing::Omitted;
+    }
+    Listing::Listed {
+        is_on_screen: !minimized && !cloaked,
+    }
+}
+
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
     exact_window_from_probe(pid, hwnd, window_info_by_handle)
@@ -211,8 +261,8 @@ fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> boo
 }
 
 /// A dismissed target is destroyed, or, after a click, is the same window and
-/// now hidden: a common dialog hides itself on OK or Save and is destroyed only
-/// later.
+/// now off the screen: a common dialog hides itself on OK or Save and is
+/// destroyed only later, and a click on a minimize button minimizes it.
 fn target_dismissed(current_pid: Option<u32>, snapshot_pid: u32, hidden: bool) -> bool {
     match current_pid {
         None => true,
@@ -286,6 +336,51 @@ pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u
     foreground_matches(target, actual, true)
 }
 
+/// [`foreground_after_click_matches`], allowing the click's effect a moment
+/// to finish. A click on a window's close or minimize button can move the
+/// foreground before the window is gone: Store apps and WinUI windows play a
+/// close or minimize animation first, so right after the click the window is
+/// still shown while another app is already in front. The check is repeated
+/// until it holds or `timeout` passes, and fails only then.
+pub(crate) fn foreground_after_click_settles(
+    target: ForegroundTarget,
+    timeout: std::time::Duration,
+) -> bool {
+    settles_within(timeout, std::time::Duration::from_millis(25), || {
+        let actual = unsafe { GetForegroundWindow() };
+        foreground_after_click_matches(target, actual.0 as usize as u64)
+    })
+}
+
+/// Whether `check` holds now or at some repeat, `interval` apart, before
+/// `timeout` has passed. It is checked once more at the deadline.
+fn settles_within(
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+    mut check: impl FnMut() -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if check() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(interval.min(deadline - now));
+    }
+}
+
+/// Whether a click took `hwnd` off the screen while keeping it: hidden,
+/// minimized, or cloaked by Windows (a Store app's frame while it closes).
+fn left_screen(hwnd: u64) -> bool {
+    let native = HWND(hwnd as *mut _);
+    !unsafe { IsWindowVisible(native) }.as_bool()
+        || unsafe { IsIconic(native) }.as_bool()
+        || is_cloaked(hwnd)
+}
+
 /// Whether `hwnd` is destroyed or hidden.
 pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     let native = HWND(hwnd as *mut _);
@@ -308,7 +403,7 @@ fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) 
     let target_dismissed = target_dismissed(
         current_target_pid,
         target.pid,
-        after_click && !unsafe { IsWindowVisible(HWND(target.hwnd as *mut _)) }.as_bool(),
+        after_click && left_screen(target.hwnd),
     );
 
     post_action_foreground_allowed(PostActionForegroundRelation {
@@ -343,6 +438,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     }
     let minimized = unsafe { IsIconic(native) }.as_bool();
     let (x, y, width, height) = get_window_bounds(native);
+    let cloaked = is_cloaked(hwnd);
     Some(WindowInfo {
         hwnd,
         pid,
@@ -351,7 +447,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
         y,
         width,
         height,
-        is_on_screen: !minimized,
+        is_on_screen: !minimized && !cloaked,
         minimized,
     })
 }
@@ -407,6 +503,14 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
 
+    let Listing::Listed { is_on_screen } = listing(
+        &window_class_name(hwnd),
+        is_cloaked(hwnd.0 as u64),
+        minimized,
+    ) else {
+        return TRUE;
+    };
+
     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
     let (x, y, w, h) = get_window_bounds(hwnd);
 
@@ -418,7 +522,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         y,
         width: w,
         height: h,
-        is_on_screen: !minimized,
+        is_on_screen,
         minimized,
     });
 
@@ -674,11 +778,75 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod cloaked_listing_tests {
+    use super::{listing, Listing};
+
+    #[test]
+    fn a_cloaked_store_app_content_window_is_left_out() {
+        assert_eq!(
+            listing("Windows.UI.Core.CoreWindow", true, false),
+            Listing::Omitted
+        );
+    }
+
+    #[test]
+    fn a_shown_store_app_content_window_stays_listed_on_screen() {
+        assert_eq!(
+            listing("Windows.UI.Core.CoreWindow", false, false),
+            Listing::Listed { is_on_screen: true }
+        );
+    }
+
+    #[test]
+    fn another_cloaked_window_is_listed_off_screen() {
+        assert_eq!(
+            listing("ApplicationFrameWindow", true, false),
+            Listing::Listed {
+                is_on_screen: false
+            }
+        );
+        assert_eq!(
+            listing("Chrome_WidgetWin_1", false, true),
+            Listing::Listed {
+                is_on_screen: false
+            }
+        );
+        assert_eq!(
+            listing("Chrome_WidgetWin_1", false, false),
+            Listing::Listed { is_on_screen: true }
+        );
+    }
+
+    /// On this desktop: a Store app such as Calculator, while open, has a
+    /// cloaked content window that must not be listed, and any other cloaked
+    /// window is listed off screen.
+    #[test]
+    fn the_live_listing_has_no_cloaked_content_window_and_no_cloaked_window_on_screen() {
+        use windows::Win32::Foundation::HWND;
+        for window in super::list_windows(None) {
+            if !super::is_cloaked(window.hwnd) {
+                continue;
+            }
+            let class = super::window_class_name(HWND(window.hwnd as *mut _));
+            assert_ne!(
+                class,
+                super::STORE_APP_CONTENT_CLASS,
+                "listed a cloaked content window: {window:?}"
+            );
+            assert!(
+                !window.is_on_screen,
+                "cloaked window listed on screen: {window:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        owner_chain_reaches_target, post_action_foreground_allowed, settles_within,
+        target_dismissed, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -846,6 +1014,36 @@ mod exact_window_tests {
     }
 
     #[test]
+    fn a_check_that_holds_a_moment_later_settles() {
+        let mut calls = 0;
+        assert!(settles_within(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(5),
+            || {
+                calls += 1;
+                calls >= 3
+            },
+        ));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn a_check_that_never_holds_fails_after_the_timeout() {
+        let started = std::time::Instant::now();
+        let mut calls = 0;
+        assert!(!settles_within(
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(10),
+            || {
+                calls += 1;
+                false
+            },
+        ));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(60));
+        assert!(calls >= 2);
+    }
+
+    #[test]
     fn stale_reused_invisible_or_cyclic_foreground_is_denied() {
         let mut stale = relation(false, true, true);
         stale.target_identity_live = false;
@@ -857,6 +1055,133 @@ mod exact_window_tests {
         stale.actual_visible = false;
         assert!(!post_action_foreground_allowed(stale));
         assert!(!owner_chain_reaches_target(10, 30, |_| Some(30)));
+    }
+}
+
+#[cfg(test)]
+mod click_dismissal_live_tests {
+    use super::{
+        capture_foreground_target, foreground_after_click_matches, foreground_after_click_settles,
+    };
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+        PeekMessageW, RegisterClassW, ShowWindow, MSG, PM_REMOVE, SHOW_WINDOW_CMD, SW_HIDE,
+        SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Shows an unowned window that is not in front, and `after` a moment
+    /// applies `effect` to it, as a close or minimize animation ends.
+    fn window_that(effect: Option<SHOW_WINDOW_CMD>, after: Duration) -> (u64, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("CuaClickDismissalTest"),
+                ..Default::default()
+            };
+            // Another test may have registered the class already.
+            let _ = RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.lpszClassName,
+                w!("cua click dismissal test"),
+                WS_OVERLAPPEDWINDOW,
+                120,
+                120,
+                320,
+                240,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create window");
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            tx.send(hwnd.0 as u64).expect("send hwnd");
+            let started = Instant::now();
+            let mut applied = effect.is_none();
+            let mut msg = MSG::default();
+            while started.elapsed() < Duration::from_millis(2_500) {
+                if !applied && started.elapsed() >= after {
+                    let _ = ShowWindow(hwnd, effect.expect("effect"));
+                    applied = true;
+                }
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        let hwnd = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("window created");
+        (hwnd, thread)
+    }
+
+    fn foreground() -> u64 {
+        unsafe { GetForegroundWindow() }.0 as usize as u64
+    }
+
+    fn confirmed_after(effect: SHOW_WINDOW_CMD) {
+        let (hwnd, thread) = window_that(Some(effect), Duration::from_millis(300));
+        let target = capture_foreground_target(hwnd).expect("target");
+        assert!(
+            !foreground_after_click_matches(target, foreground()),
+            "the window is still shown and not in front, so the click is not confirmed yet"
+        );
+        let started = Instant::now();
+        assert!(foreground_after_click_settles(
+            target,
+            Duration::from_millis(1_500)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        thread.join().expect("window thread");
+    }
+
+    /// A click on a close button whose window disappears only after its
+    /// close animation, while another window is already in front.
+    #[test]
+    #[ignore = "shows a window on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn a_window_that_hides_a_moment_after_the_click_confirms_it() {
+        confirmed_after(SW_HIDE);
+    }
+
+    /// A click on a minimize button.
+    #[test]
+    #[ignore = "shows a window on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn a_window_that_minimizes_a_moment_after_the_click_confirms_it() {
+        confirmed_after(SW_SHOWMINNOACTIVE);
+    }
+
+    /// A window that stays shown while another app is in front still fails.
+    #[test]
+    #[ignore = "shows a window on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn a_window_left_shown_behind_another_app_is_not_confirmed() {
+        let (hwnd, thread) = window_that(None, Duration::ZERO);
+        let target = capture_foreground_target(hwnd).expect("target");
+        assert!(!foreground_after_click_settles(
+            target,
+            Duration::from_millis(400)
+        ));
+        thread.join().expect("window thread");
     }
 }
 

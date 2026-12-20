@@ -181,7 +181,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !dir.join("swapped").exists() {
             assert!(Instant::now() < deadline, "parent never swapped the binary");
-            std::thread::sleep(Duration::from_millis(20));
+            crate::timing::sleep(Duration::from_millis(20));
         }
         println!("before={before} after={}", was_replaced());
     }
@@ -210,7 +210,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !dir.path().join("started").exists() {
             assert!(Instant::now() < deadline, "child never started");
-            std::thread::sleep(Duration::from_millis(20));
+            crate::timing::sleep(Duration::from_millis(20));
         }
         let staged = dir.path().join("cua-driver.new");
         std::fs::copy(&test_binary, &staged).unwrap();

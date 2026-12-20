@@ -456,6 +456,14 @@ pub fn init(cfg: CursorConfig) {
         |event: cua_driver_core::cursor_events::CursorEvent| {
             use cua_driver_core::cursor_events::{CursorEvent, CursorEventPhase};
             let (session, cmd) = match event {
+                CursorEvent::SetSessionIdentity {
+                    session,
+                    label,
+                    avatar_png,
+                } => (
+                    session,
+                    OverlayCommand::SetSessionIdentity { label, avatar_png },
+                ),
                 CursorEvent::SetSessionLabel { session, label } => {
                     (session, OverlayCommand::SetSessionLabel(label))
                 }
@@ -1240,7 +1248,7 @@ fn render_loop(
             // Sleep remainder of frame budget.
             let elapsed = Instant::now().duration_since(last_tick);
             if let Some(remaining) = target_frame_ms.checked_sub(elapsed) {
-                std::thread::sleep(remaining);
+                crate::timing::sleep(remaining);
             }
         }
     }
@@ -1387,7 +1395,7 @@ fn dispatch_order_front(win_ptr: usize) {
 ///
 /// `NSWindowAbove = 1`; `orderWindow:relativeTo:` accepts any CGWindowID as
 /// the `relativeTo` argument — it works cross-application via CGS.
-fn target_is_frontmost_visible_window(
+pub(crate) fn target_is_frontmost_visible_window(
     target_wid: u64,
     frontmost_pid: Option<i32>,
     windows: &[crate::windows::WindowInfo],

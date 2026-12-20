@@ -635,7 +635,7 @@ fn wait_for_grants_with(
         if let Some(deadline) = opts.deadline {
             wait = wait.min(deadline.saturating_sub(start.elapsed()));
         }
-        std::thread::sleep(wait);
+        crate::timing::sleep(wait);
 
         let new_missing = probe();
         let now = Instant::now();

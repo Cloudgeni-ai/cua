@@ -551,6 +551,16 @@ pub(crate) fn screenshot_window_click_target(
 }
 
 fn screenshot_window_mapped(hwnd: u64) -> Result<(Vec<u8>, bool, Option<FrameGeometry>)> {
+    // DWM draws nothing of a cloaked window on this screen, so neither
+    // Windows' own window capture nor the screen holds its current pixels:
+    // a screen-region crop would show whatever else is at its stale position.
+    if crate::win32::windows::is_cloaked(hwnd) {
+        bail!(
+            "cannot capture window 0x{hwnd:x}: Windows is not showing it on this screen \
+             (it is cloaked, for example on another virtual desktop or a suspended app). \
+             Call bring_to_front with this window_id to show it, then capture it again."
+        );
+    }
     match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
         Ok(capture) => Ok(capture),
         Err(primary_error) => {

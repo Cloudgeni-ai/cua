@@ -155,7 +155,7 @@ impl ActivationLease {
                              through the AppKit activation route did not finish in time"
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    crate::timing::sleep(Duration::from_millis(25));
                 }
                 Decision::Activate {
                     deactivate_previous,
@@ -179,7 +179,7 @@ impl ActivationLease {
             post_appkit_event(old_pid, old_wid, SUBTYPE_DEACTIVATED);
         }
         post_appkit_event(pid, window_id, SUBTYPE_ACTIVATED);
-        std::thread::sleep(ACTIVATION_SETTLE);
+        crate::timing::sleep(ACTIVATION_SETTLE);
         let confirmed = wait_frontmost(pid, true, ACTIVATION_CONFIRM);
         let mut t = lock();
         if confirmed {
@@ -216,7 +216,7 @@ impl Drop for ActivationLease {
         };
         let pid = self.pid;
         std::thread::spawn(move || {
-            std::thread::sleep(IDLE_DEACTIVATE);
+            crate::timing::sleep(IDLE_DEACTIVATE);
             let window_id = {
                 let mut t = lock();
                 if t.pid != Some(pid)
@@ -287,7 +287,7 @@ fn wait_frontmost(pid: i32, want: bool, timeout: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        crate::timing::sleep(Duration::from_millis(20));
     }
 }
 
@@ -384,7 +384,7 @@ pub fn click(
 ) -> anyhow::Result<()> {
     for event in click_plan(local, window_height, count) {
         post_ns_mouse_event(pid, window_id, screen, event)?;
-        std::thread::sleep(EVENT_GAP);
+        crate::timing::sleep(EVENT_GAP);
     }
     Ok(())
 }

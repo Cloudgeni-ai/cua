@@ -21,26 +21,55 @@ struct Ui {
     screen: u8,
     email: String,
     dialog_open: bool,
+    /// The "Reminders" checkbox; "Stuck" never changes when pressed.
+    reminders: bool,
+    /// "Select all" reads mixed until pressed, then checked.
+    select_all_pressed: bool,
     /// A transient popup (no useful controls) stacked on top.
     bubble_open: bool,
     /// Reads left before the "Finish" button appears on screen 2.
     finish_delay_reads: u32,
+    /// Reads left before a dialog's "Save" button appears on screen 4,
+    /// over a page that already shows a link "Save".
+    save_delay_reads: u32,
+    /// Reads say they stopped at their node budget.
+    truncated: bool,
+    /// The "Unsaved changes" window, searched first, shows two buttons "OK",
+    /// and the main window one.
+    dialog_ok: bool,
+    /// Lists window 11, off screen, and window 12, shown but still empty.
+    /// Window 10 is never listed (it closed). All three read no elements.
+    empty_windows: bool,
     snapshot: u32,
     /// Element labels of the latest read, by element index.
     last_labels: Vec<(String, String)>,
+    /// Whether each window read listed only the menu bar's titles.
+    menu_bar_collapsed: Vec<bool>,
     calls: Vec<(String, Value)>,
 }
 
 impl Ui {
     fn elements(&mut self, window_id: u64) -> Vec<(&'static str, String, Option<String>)> {
+        if (10..=12).contains(&window_id) {
+            return Vec::new();
+        }
         if window_id == 9 {
             return vec![("AXButton", "Done".into(), None)];
         }
         if window_id == 8 {
+            if self.dialog_ok {
+                return vec![
+                    ("AXButton", "OK".into(), None),
+                    ("AXButton", "OK".into(), None),
+                ];
+            }
             return vec![
                 ("AXButton", "Discard".into(), None),
                 ("AXButton", "Keep".into(), None),
             ];
+        }
+        if self.dialog_ok {
+            return vec![("AXButton", "OK".into(), None)];
         }
         match self.screen {
             0 => vec![
@@ -48,6 +77,44 @@ impl Ui {
                 ("AXButton", "Next".into(), None),
                 ("AXButton", "OK".into(), None),
                 ("AXButton", "OK".into(), None),
+                (
+                    "AXCheckBox",
+                    "Reminders".into(),
+                    Some(if self.reminders { "1" } else { "0" }.into()),
+                ),
+                ("AXCheckBox", "Stuck".into(), Some("0".into())),
+                (
+                    "AXCheckBox",
+                    "Select all".into(),
+                    Some(if self.select_all_pressed { "1" } else { "2" }.into()),
+                ),
+            ],
+            // A web page: "Edit billing" is a link, "Plan" only text.
+            2 => vec![
+                ("AXButton", "Cancel".into(), None),
+                ("AXLink", "Edit billing".into(), None),
+                ("AXStaticText", "Plan".into(), None),
+            ],
+            // A page with a link "Save" under a dialog still rendering.
+            4 => {
+                let mut rows = vec![("AXLink", "Save".into(), None)];
+                if self.save_delay_reads == 0 {
+                    rows.push(("AXButton", "Save".into(), None));
+                } else {
+                    self.save_delay_reads -= 1;
+                }
+                rows
+            }
+            // A page with two links "Details" and no button of the name.
+            5 => vec![
+                ("AXLink", "Details".into(), None),
+                ("AXLink", "Details".into(), None),
+            ],
+            // A page that keeps changing (a progress line), with a link
+            // "Edit billing".
+            6 => vec![
+                ("AXLink", "Edit billing".into(), None),
+                ("AXStaticText", format!("Loading {}%", self.snapshot), None),
             ],
             _ => {
                 let mut rows = vec![("AXButton", "Back".into(), None)];
@@ -98,6 +165,18 @@ impl Tool for Fake {
                         "bounds": {"x": 500.0, "y": 0.0, "width": 200.0, "height": 100.0}
                     }));
                 }
+                if ui.empty_windows {
+                    windows.push(json!({
+                        "pid": 42, "window_id": 11, "app_name": "Demo", "title": "Hidden",
+                        "z_index": 0, "is_on_screen": false,
+                        "bounds": {"x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0}
+                    }));
+                    windows.push(json!({
+                        "pid": 42, "window_id": 12, "app_name": "Demo", "title": "Loading",
+                        "z_index": 0, "is_on_screen": true,
+                        "bounds": {"x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0}
+                    }));
+                }
                 ToolResult::text("windows").with_structured(json!({ "windows": windows }))
             }
             "list_apps" => ToolResult::text("apps").with_structured(json!({
@@ -105,6 +184,8 @@ impl Tool for Fake {
             })),
             "get_window_state" => {
                 let window_id = args["window_id"].as_u64().unwrap_or(7);
+                ui.menu_bar_collapsed
+                    .push(crate::window_state_view::menu_bar_collapsed());
                 ui.snapshot += 1;
                 let snapshot = ui.snapshot;
                 let rows = ui.elements(window_id);
@@ -120,7 +201,7 @@ impl Tool for Fake {
                         "role": role,
                         "depth": 1,
                         "label": label,
-                        "frame": {"x": 0, "y": 0, "w": 10, "h": 10},
+                        "frame": {"x": 0, "y": index * 20, "w": 10, "h": 10},
                     });
                     if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) {
                         element["value"] = json!(value);
@@ -138,6 +219,7 @@ impl Tool for Fake {
                     "snapshot_id": format!("s{snapshot:08x}"),
                     "elements": elements,
                     "tree_markdown": markdown,
+                    "truncated": ui.truncated,
                 }))
             }
             "click" | "set_value" => {
@@ -155,6 +237,8 @@ impl Tool for Fake {
                         ui.email = args["value"].as_str().unwrap_or_default().to_owned()
                     }
                     ("click", "Next") => ui.screen = 1,
+                    ("click", "Reminders") => ui.reminders = !ui.reminders,
+                    ("click", "Select all") => ui.select_all_pressed = true,
                     ("click", "Back") => ui.dialog_open = true,
                     ("click", "Keep") | ("click", "Discard") => ui.dialog_open = false,
                     _ => {}
@@ -312,6 +396,29 @@ async fn several_matches_fail_with_the_candidates_and_nth_picks_one() {
     assert!(message.contains("nth 1: [4] AXButton \"OK\""), "{message}");
     assert!(harness.calls("click").is_empty(), "nothing clicked");
 
+    // Another window of the app with one "OK" is not the one meant: the tie
+    // in the window searched first is the answer.
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.dialog_open = true;
+        ui.dialog_ok = true;
+    }
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "OK"}}]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        text(&result).contains("2 elements match"),
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("click").is_empty(), "nothing clicked");
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.dialog_open = false;
+        ui.dialog_ok = false;
+    }
+
     let result = harness
         .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "OK", "nth": 1}}]}))
         .await;
@@ -455,6 +562,27 @@ async fn later_steps_inherit_the_window() {
 }
 
 #[tokio::test]
+async fn a_desktop_scoped_step_does_not_inherit_the_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"pid": 42, "window_id": 7, "steps": [
+            {"click": {"app": "Demo", "role": "textfield", "name": "Email"}},
+            {"drag": {"scope": "desktop", "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 20}},
+            {"press_key": {"key": "tab"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let dragged = &harness.calls("drag")[0];
+    assert_eq!(dragged["scope"], "desktop");
+    assert!(dragged.get("pid").is_none(), "{dragged}");
+    assert!(dragged.get("window_id").is_none(), "{dragged}");
+    // A later window step still gets the window the batch used.
+    let pressed = &harness.calls("press_key")[0];
+    assert_eq!(pressed["pid"], 42);
+    assert_eq!(pressed["window_id"], 7);
+}
+
+#[tokio::test]
 async fn a_popup_on_top_does_not_hide_the_main_window() {
     let harness = Harness::new();
     harness.ui.lock().unwrap().bubble_open = true;
@@ -546,4 +674,437 @@ async fn a_trailing_get_window_state_in_shorthand_is_the_observation() {
         harness.calls("get_window_state").last().unwrap()["window_id"],
         7
     );
+}
+
+#[tokio::test]
+async fn a_button_named_for_a_link_is_pressed_as_the_link_at_once() {
+    // Every run of a repeated web procedure asked for button "Edit billing",
+    // a link on the page: the step waited its whole timeout, then failed.
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().screen = 2;
+    let started = std::time::Instant::now();
+    let result = harness
+        .run(json!({"steps": [
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Edit billing", "exact": true,
+                          "enabled": true, "timeout_ms": 10000}},
+            {"click": {"role": "button", "name": "Edit billing", "exact": true}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    // The stand-in is used once the window has stayed the same for 1.5 s.
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(1_400), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    let clicks = harness.calls("click");
+    assert_eq!(clicks.len(), 1);
+    assert!(clicks[0]["element_token"].as_str().unwrap().ends_with(":2"));
+    let message = text(&result);
+    assert!(
+        message.contains(
+            "2. click ok: click Edit billing done; no button \"Edit billing\" (exact) here, \
+             so it used the link of that name, [2] AXLink \"Edit billing\"; name it as role \
+             \"link\" next time; on [2] AXLink \"Edit billing\""
+        ),
+        "{message}"
+    );
+    let structured = result.structured_content.unwrap();
+    assert!(structured["steps"][1]["target"]["role_note"]
+        .as_str()
+        .unwrap()
+        .contains("used the link"));
+    assert_eq!(
+        structured["steps"][1]["target"]["stand_in"],
+        json!({"role": "AXLink", "name": "Edit billing"})
+    );
+    assert!(structured["steps"][0]["wait_for"]["role_note"]
+        .as_str()
+        .unwrap()
+        .contains("used the link"));
+}
+
+#[tokio::test]
+async fn a_wait_for_a_name_shown_only_as_text_waits_its_whole_time() {
+    // A slow page may yet render the button behind a heading of its name.
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().screen = 2;
+    let started = std::time::Instant::now();
+    let result = harness
+        .run(json!({"steps": [
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Plan", "timeout_ms": 2500}},
+            {"click": {"role": "button", "name": "Plan"}}
+        ]}))
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(result.is_error, Some(true));
+    let message = text(&result);
+    assert!(message.contains("no button \"Plan\""), "{message}");
+    assert!(
+        message.contains("nearest: [3] AXStaticText \"Plan\""),
+        "{message}"
+    );
+    assert!(!message.contains("stopped"), "{message}");
+    assert!(elapsed >= Duration::from_millis(2_000), "{elapsed:?}");
+    assert!(harness.calls("click").is_empty(), "nothing pressed");
+}
+
+#[tokio::test]
+async fn a_window_that_never_settles_takes_no_stand_in() {
+    // The page keeps changing until the wait runs out: the link is not
+    // taken for the button, and the step fails as it would without it.
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().screen = 6;
+    let result = harness
+        .run(json!({"steps": [
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Edit billing",
+                          "exact": true, "timeout_ms": 2500}},
+            {"click": {"role": "button", "name": "Edit billing", "exact": true}}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    let message = text(&result);
+    assert!(
+        message.contains("no button \"Edit billing\" (exact)")
+            && message.contains("nearest: [1] AXLink \"Edit billing\"")
+            && message.contains("checked for"),
+        "{message}"
+    );
+    assert!(!message.contains("used the link"), "{message}");
+    assert!(harness.calls("click").is_empty(), "nothing pressed");
+}
+
+#[tokio::test]
+async fn a_truncated_read_takes_no_stand_in() {
+    // The read stopped at its node budget: the button may lie past the cut.
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.screen = 2;
+        ui.truncated = true;
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Edit billing",
+                          "exact": true, "timeout_ms": 2500}},
+            {"click": {"role": "button", "name": "Edit billing", "exact": true}}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        !text(&result).contains("used the link"),
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("click").is_empty(), "nothing pressed");
+}
+
+#[tokio::test]
+async fn a_button_that_appears_after_a_link_of_its_name_is_the_one_pressed() {
+    // An earlier step opened a dialog with a "Save" button over a page that
+    // already shows a link "Save": the link must not be pressed while the
+    // dialog is still rendering.
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.screen = 4;
+        ui.save_delay_reads = 3;
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Save", "exact": true,
+                          "enabled": true, "timeout_ms": 10000}},
+            {"click": {"role": "button", "name": "Save", "exact": true}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let clicks = harness.calls("click");
+    assert_eq!(clicks.len(), 1);
+    assert!(
+        clicks[0]["element_token"].as_str().unwrap().ends_with(":2"),
+        "{}",
+        clicks[0]
+    );
+    let message = text(&result);
+    assert!(!message.contains("used the link"), "{message}");
+    let structured = result.structured_content.unwrap();
+    assert!(structured["steps"][1]["target"]["stand_in"].is_null());
+}
+
+#[tokio::test]
+async fn two_links_of_the_name_fail_a_button_step_once_the_window_settles() {
+    // Neither link is the one meant: the wait does not hold on either, and
+    // the step fails naming both, without waiting out its timeout.
+    for steps in [
+        json!([
+            {"wait_for": {"app": "Demo", "role": "button", "name": "Details", "exact": true,
+                          "enabled": true, "timeout_ms": 10000}},
+            {"click": {"role": "button", "name": "Details", "exact": true}}
+        ]),
+        json!([{"click": {"app": "Demo", "role": "button", "name": "Details", "exact": true}}]),
+    ] {
+        let harness = Harness::new();
+        harness.ui.lock().unwrap().screen = 5;
+        let started = std::time::Instant::now();
+        let result = harness.run(json!({ "steps": steps })).await;
+        let elapsed = started.elapsed();
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        let message = text(&result);
+        assert!(
+            message.contains(
+                "2 elements of other roles have that exact name; name the role of the one \
+                 meant: [1] AXLink \"Details\"; [2] AXLink \"Details\""
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("used the link"), "{message}");
+        assert!(elapsed >= Duration::from_millis(1_400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert!(harness.calls("click").is_empty(), "nothing pressed");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["steps"][0]["code"], "ambiguous", "{structured}");
+    }
+}
+
+#[tokio::test]
+async fn toggle_to_presses_a_checkbox_only_when_it_is_not_in_that_state() {
+    let harness = Harness::new();
+    let checkbox = json!({"app": "Demo", "role": "checkbox", "name": "Reminders", "exact": true});
+    // Off, asked on: pressed, and the state is read after.
+    let result = harness
+        .run(json!({"steps": [{"click": checkbox.clone(), "toggle_to": true}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert!(harness.ui.lock().unwrap().reminders);
+    assert_eq!(harness.calls("click").len(), 1);
+    let structured = result.structured_content.unwrap();
+    assert_eq!(structured["steps"][0]["toggle"], "pressed");
+
+    // On, asked on again: left as it is.
+    let result = harness
+        .run(json!({"steps": [{"click": checkbox.clone(), "toggle_to": true}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click").len(), 1, "not pressed again");
+    assert!(harness.ui.lock().unwrap().reminders);
+    assert!(
+        text(&result).contains("already checked"),
+        "{}",
+        text(&result)
+    );
+
+    // On, asked off: pressed.
+    let result = harness
+        .run(json!({"steps": [{"click": checkbox, "toggle_to": false}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert!(!harness.ui.lock().unwrap().reminders);
+    assert_eq!(harness.calls("click").len(), 2);
+}
+
+#[tokio::test]
+async fn toggle_to_presses_a_mixed_checkbox_either_way_and_checks_where_it_lands() {
+    let select_all = json!({"app": "Demo", "role": "checkbox", "name": "Select all"});
+    // Mixed is neither state: asked off, it is pressed, lands checked, and
+    // the step says so instead of calling it "already not checked".
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [{"click": select_all.clone(), "toggle_to": false}]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click").len(), 1, "pressed");
+    assert!(
+        text(&result).contains("pressed but does not read not checked"),
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains("already"), "{}", text(&result));
+
+    // Asked on: pressed, and it reads checked.
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [{"click": select_all, "toggle_to": true}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click").len(), 1);
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["steps"][0]["toggle"], "pressed");
+    assert!(text(&result).contains("it read mixed"), "{}", text(&result));
+}
+
+#[tokio::test]
+async fn toggle_to_fails_clearly_on_a_press_that_does_not_take_or_a_non_toggle() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "checkbox", "name": "Stuck"}, "toggle_to": true}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["steps"][0]["phase"], "expect");
+    assert!(
+        text(&result).contains("pressed but does not read checked"),
+        "{}",
+        text(&result)
+    );
+
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Next"}, "toggle_to": true}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["steps"][0]["code"], "not_a_toggle");
+    assert_eq!(harness.ui.lock().unwrap().screen, 0, "Next was not pressed");
+
+    // Only on a click that names its element.
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 7, "element_token": "s00000001:5"}, "toggle_to": true}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        text(&result).contains("rejected before running anything"),
+        "{}",
+        text(&result)
+    );
+}
+
+#[tokio::test]
+async fn a_step_whose_wait_saw_its_element_acts_on_that_read() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 7, "role": "button", "name": "Next", "exact": true},
+             "wait_for": {"pid": 42, "window_id": 7, "role": "button", "name": "Next", "exact": true}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().screen, 1, "Next was pressed");
+    // The wait's read found the button; the lookup did not read again.
+    assert_eq!(harness.calls("get_window_state").len(), 1);
+
+    // Another element of that same read is picked from it too.
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 7, "role": "button", "name": "Next", "exact": true},
+             "wait_for": {"pid": 42, "window_id": 7, "role": "textfield", "name": "Email"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("get_window_state").len(), 1);
+
+    // A lookup that may be after a menu item reads the menus the wait's
+    // read left out.
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 7, "name": "Next", "exact": true},
+             "wait_for": {"pid": 42, "window_id": 7, "role": "button", "name": "Next"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("get_window_state").len(), 2);
+    assert_eq!(
+        harness.ui.lock().unwrap().menu_bar_collapsed,
+        vec![true, false]
+    );
+}
+
+#[tokio::test]
+async fn lookups_read_the_menu_bar_menus_only_when_after_a_menu_item() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Next"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().menu_bar_collapsed, vec![true]);
+
+    // Named without a role, the element might be a menu item.
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "name": "Next"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().menu_bar_collapsed, vec![false]);
+
+    // A menu item, by any platform's role name.
+    for role in ["menuitem", "AXMenuItem", "menu item", "MenuBarItem"] {
+        let harness = Harness::new();
+        let _ = harness
+            .run(json!({"steps": [
+                {"click": {"app": "Demo", "role": role, "name": "Next", "timeout_ms": 50}}
+            ]}))
+            .await;
+        let reads = harness.ui.lock().unwrap().menu_bar_collapsed.clone();
+        assert!(
+            !reads.is_empty() && reads.iter().all(|c| !c),
+            "{role}: {reads:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_step_in_a_closed_or_hidden_window_fails_at_once() {
+    // Window 10 closed and window 11 is off screen: neither will show an
+    // element however long the step waits.
+    for (window_id, verb) in [(10, "click"), (11, "click"), (10, "wait_for")] {
+        let harness = Harness::new();
+        harness.ui.lock().unwrap().empty_windows = true;
+        let started = std::time::Instant::now();
+        let result = harness
+            .run(json!({"steps": [
+                {verb: {"pid": 42, "window_id": window_id, "role": "menuitem", "name": "Minimize"},
+                 "timeout_ms": 5_000}
+            ]}))
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(result.is_error, Some(true), "{window_id} {verb}");
+        let structured = result.structured_content.clone().unwrap();
+        assert_eq!(
+            structured["steps"][0]["code"],
+            "window_not_on_screen",
+            "{window_id} {verb}: {}",
+            text(&result)
+        );
+        assert!(
+            text(&result).contains(&format!(
+                "window {window_id} is closed or not on screen, so nothing in it can be found"
+            )),
+            "{}",
+            text(&result)
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "{window_id} {verb}: {elapsed:?}"
+        );
+        assert!(harness.calls("click").is_empty());
+    }
+
+    // Window 12 is shown but has not drawn its elements yet: still waited
+    // for.
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().empty_windows = true;
+    let started = std::time::Instant::now();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 12, "role": "menuitem", "name": "Minimize"},
+             "timeout_ms": 600}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(
+        structured["steps"][0]["code"],
+        "not_found",
+        "{}",
+        text(&result)
+    );
+    assert!(started.elapsed() >= Duration::from_millis(500));
 }

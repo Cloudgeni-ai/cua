@@ -43,7 +43,9 @@ const REFUSED_RETRY_BACKOFF_SECONDS: f64 = 3.0;
 const RUN_LOOP_PUMPS_PER_POLL: u32 = 4;
 const WEB_AREA_ROLE: &str = "AXWebArea";
 const MENU_BAR_ROLE: &str = "AXMenuBar";
-const WEB_AREA_MAX_DEPTH: u32 = 10;
+/// Chrome's page web area sits about nine levels below the app; the node
+/// budget, not the depth, bounds the probe.
+const WEB_AREA_MAX_DEPTH: u32 = 16;
 const WEB_AREA_PROBE_NODES: u32 = 400;
 const WEB_AREA_SETTLE_SAMPLE_CAP: u32 = 128;
 
@@ -83,13 +85,15 @@ enum Attempt {
     Run { prior_timeouts: u32 },
 }
 
-/// Chromium or Electron: a Chromium-family name or bundle id, or an app bundle
-/// that carries `Electron Framework.framework`.
+/// Chromium or Electron: a Chromium-family name or bundle id, an app bundle
+/// that carries `Electron Framework.framework`, or one that ships Chromium's
+/// engine under any framework name (see [`chromium_app`]).
 fn is_chromium_family(pid: i32) -> bool {
     crate::browser::platform::is_chromium(
         &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
         &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
     ) || crate::apps::bundles_electron(pid)
+        || chromium_app(pid)
 }
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
@@ -254,7 +258,7 @@ fn pump_bounded(seconds: f64, mut pump: impl FnMut(f64)) {
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
-        std::thread::sleep(remaining);
+        crate::timing::sleep(remaining);
     }
 }
 
@@ -336,6 +340,40 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
             state.insert(pid, ProcessEnablement { stamp, wait });
         }
     }
+}
+
+/// Whether `pid` is a Chromium-family browser or an Electron or CEF app: a
+/// known browser identity, or an app bundle that ships Chromium's engine.
+pub(crate) fn chromium_app(pid: i32) -> bool {
+    crate::apps::bundle_id_for_pid(pid)
+        .is_some_and(|bundle_id| crate::tools::is_chromium_identity(&bundle_id))
+        || crate::apps::path_of_pid(pid)
+            .is_some_and(|exe| ships_chromium(std::path::Path::new(&exe)))
+}
+
+/// Chromium's resource pack, which every build of the engine ships inside its
+/// framework (Chrome, Edge, Arc, Electron under any framework name, CEF).
+const CHROMIUM_RESOURCE_PACK: &str = "Resources/chrome_100_percent.pak";
+
+/// Whether an app bundle holding `exe` ships a framework with Chromium's
+/// resource pack.
+fn ships_chromium(exe: &std::path::Path) -> bool {
+    exe.ancestors()
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .any(|bundle| {
+            let Ok(entries) = std::fs::read_dir(bundle.join("Contents/Frameworks")) else {
+                return false;
+            };
+            entries.flatten().any(|entry| {
+                let framework = entry.path();
+                framework.extension().is_some_and(|ext| ext == "framework")
+                    && (framework.join(CHROMIUM_RESOURCE_PACK).exists()
+                        || framework
+                            .join("Versions/Current")
+                            .join(CHROMIUM_RESOURCE_PACK)
+                            .exists())
+            })
+        })
 }
 
 /// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
@@ -462,6 +500,35 @@ pub unsafe fn flush_pending_web_updates_for_element(pid: i32, element: AXUIEleme
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_bundle_with_chromium_s_resource_pack_ships_chromium() {
+        let root = std::env::temp_dir().join(format!("chromium-detect-{}", std::process::id()));
+        let browser = root.join("Browser.app/Contents");
+        std::fs::create_dir_all(browser.join("MacOS")).unwrap();
+        let resources = browser.join("Frameworks/Browser Framework.framework/Versions/1/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(resources.join("chrome_100_percent.pak"), b"").unwrap();
+        std::os::unix::fs::symlink(
+            "1",
+            browser.join("Frameworks/Browser Framework.framework/Versions/Current"),
+        )
+        .unwrap();
+        let flat = root.join("Player.app/Contents/Frameworks/Embedded.framework/Resources");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("chrome_100_percent.pak"), b"").unwrap();
+        let native = root.join("Notes.app/Contents");
+        std::fs::create_dir_all(native.join("MacOS")).unwrap();
+        std::fs::create_dir_all(native.join("Frameworks/Sparkle.framework/Resources")).unwrap();
+
+        assert!(ships_chromium(&browser.join("MacOS/Browser")));
+        assert!(ships_chromium(
+            &root.join("Player.app/Contents/MacOS/Player")
+        ));
+        assert!(!ships_chromium(&native.join("MacOS/Notes")));
+        assert!(!ships_chromium(std::path::Path::new("/usr/bin/true")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn drive(script: Vec<WebContent>) -> (bool, Vec<String>) {
         let log = RefCell::new(Vec::new());

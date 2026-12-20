@@ -17,7 +17,10 @@
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
-use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
+use super::window_scope::{
+    adds_focused_sheet, decide_window_scope, FocusedSheet, ScopeDecision, TopLevelCandidate,
+    WindowScope,
+};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
 use std::time::Instant;
@@ -53,6 +56,83 @@ const MAX_WEB_FLUSH_WINDOWS: usize = 4;
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {
     let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
+}
+
+/// The shortest messaging timeout a budgeted read is given: below it, an app
+/// that answers at all is cut off mid-answer.
+const AX_MIN_BUDGETED_TIMEOUT_SECONDS: f32 = 0.1;
+
+/// [`set_messaging_timeout`], shortened to what is left of a timed walk.
+unsafe fn set_messaging_timeout_within(element: AXUIElementRef, budget: &WalkBudget) {
+    let _ = AXUIElementSetMessagingTimeout(element, messaging_timeout_for(budget.remaining()));
+}
+
+/// The messaging timeout for a request with `left` of its time remaining
+/// (`None`: no time limit).
+fn messaging_timeout_for(left: Option<std::time::Duration>) -> f32 {
+    left.map_or(AX_MESSAGING_TIMEOUT_SECONDS, |left| {
+        left.as_secs_f32().clamp(
+            AX_MIN_BUDGETED_TIMEOUT_SECONDS,
+            AX_MESSAGING_TIMEOUT_SECONDS,
+        )
+    })
+}
+
+/// Deadline for the requests that find the requested window before the walk's
+/// own clock starts: the application's `AXChildren` and `AXWindows`, and the
+/// role of each of those. It is the walk's `timeout_ms` again (the budget's
+/// clock starts only at the first node, see [`WalkBudget`]) plus one full
+/// messaging timeout, so an app that answers each request late but within
+/// that timeout is still read as before. Without it an app that does not
+/// answer, such as one tracking an open menu on its main thread, held each of
+/// these requests for the full messaging timeout, and the read failed outright
+/// at its backstop instead of returning in time.
+struct SetupDeadline(Option<Instant>);
+
+impl SetupDeadline {
+    fn new(limit: Option<std::time::Duration>) -> Self {
+        let slack = std::time::Duration::from_secs_f32(AX_MESSAGING_TIMEOUT_SECONDS);
+        Self(limit.map(|limit| Instant::now() + limit + slack))
+    }
+
+    fn passed(&self) -> bool {
+        self.0.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// The messaging timeout for a request made now: what is left before the
+    /// deadline, within the ordinary limits.
+    fn timeout_now(&self) -> f32 {
+        messaging_timeout_for(
+            self.0
+                .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+        )
+    }
+
+    /// Bound `element`'s next request by what is left before the deadline.
+    unsafe fn bound(&self, element: AXUIElementRef) {
+        let _ = AXUIElementSetMessagingTimeout(element, self.timeout_now());
+    }
+
+    /// Before the deadline, bound `element`'s next request by what is left
+    /// and return `true`; after it, leave `element` unasked and return `false`.
+    unsafe fn admit(&self, element: AXUIElementRef) -> bool {
+        if self.passed() {
+            return false;
+        }
+        self.bound(element);
+        true
+    }
+}
+
+/// Gives an element the ordinary [`set_messaging_timeout`] back when dropped,
+/// whichever way the walk leaves it.
+struct RestoreMessagingTimeout(AXUIElementRef);
+
+impl Drop for RestoreMessagingTimeout {
+    fn drop(&mut self) {
+        // SAFETY: the walk holds the element for as long as this guard lives.
+        unsafe { set_messaging_timeout(self.0) }
+    }
 }
 
 /// A single node in the AX tree.
@@ -402,10 +482,12 @@ fn walk_tree_with_web_content(
             // has not started answering AX rejects the flip without caching the
             // refusal, so each launch-wait attempt asks again.
             let attempt_started = Instant::now();
+            let setup = SetupDeadline::new(budget.time_limit());
+            setup.bound(app_elem);
             super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
 
             let (mut top_level, ax_windows_error, mut enumeration) =
-                copy_top_level(app_elem, pid, window_id);
+                copy_top_level(app_elem, pid, window_id, &setup);
 
             // Scope: keep non-window children (menu bar) + the target window —
             // but ONLY once the target window has actually been identified. When
@@ -413,30 +495,54 @@ fn walk_tree_with_web_content(
             // and walks nothing; it must never fall back to "everything that isn't
             // a window", which is how issue #2237 returned menu bars as panels.
             let Some(wid) = window_id else {
+                set_messaging_timeout(app_elem);
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision =
-                scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
+            let mut decision = scope_top_level(
+                &mut top_level,
+                pid,
+                wid,
+                ax_windows_error,
+                &mut enumeration,
+                &setup,
+            );
+            set_messaging_timeout(app_elem);
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
                     LaunchStep::Retry(pause) => {
                         release_all(top_level);
-                        std::thread::sleep(pause);
+                        crate::timing::sleep(pause);
                         continue;
                     }
                     // Still unresolved because the app never finished
                     // launching: say so instead of blaming the window scope.
                     LaunchStep::TimedOut => budget.stop_for_app_lookup_timeout(),
+                    // The app ran out the time before saying which element
+                    // is the window: it did not answer, which says nothing
+                    // about the window. The window itself is the one element
+                    // left unread.
+                    LaunchStep::Proceed if setup.passed() => {
+                        decision.scope = WindowScope::Unanswered;
+                        budget.children_unread_for_timeout();
+                    }
                     LaunchStep::Proceed => {}
                 }
             }
-            let walk = decision
+            let mut walk: Vec<AXUIElementRef> = decision
                 .walk
                 .iter()
                 .map(|&index| top_level[index])
                 .collect();
+            if decision.scope.is_matched() && !setup.passed() {
+                if let Some(sheet) = copy_detached_sheet(app_elem, wid, &setup) {
+                    // Released with the other top-level elements.
+                    top_level.push(sheet);
+                    walk.push(sheet);
+                }
+                set_messaging_timeout(app_elem);
+            }
             ax_enumeration =
                 matches!(decision.scope, WindowScope::AxUnresolved { .. }).then_some(enumeration);
             window_scope = Some(decision.scope);
@@ -516,13 +622,25 @@ unsafe fn copy_top_level(
     app_elem: AXUIElementRef,
     pid: i32,
     window_id: Option<u32>,
+    setup: &SetupDeadline,
 ) -> (Vec<AXUIElementRef>, Option<AXError>, AXEnumerationSummary) {
+    setup.bound(app_elem);
     let mut top_level = copy_children(app_elem);
     let children_count = top_level.len();
     // A requested window on another Space is absent from AXWindows; the
     // `_including` variant recovers it by exact CGWindowID.
+    setup.bound(app_elem);
     let (from_windows, ax_windows_error) = match window_id {
-        Some(wid) => copy_ax_windows_including_or_error(app_elem, pid, wid),
+        // Each window's id is a request to the app too; none is asked for
+        // once the deadline has passed (the windows left are then unread,
+        // see `scope_top_level`).
+        Some(wid) => copy_ax_windows_including_bounded(app_elem, pid, wid, |window| {
+            if setup.passed() {
+                return false;
+            }
+            setup.bound(window);
+            true
+        }),
         None => (copy_ax_windows(app_elem), None),
     };
     let windows_count = from_windows.len();
@@ -556,16 +674,20 @@ unsafe fn copy_top_level(
 /// window it is attached to. When no window claims `wid`, the matching
 /// attached sheet is appended to `top_level`, so the walk covers that sheet
 /// and not the parent window's own controls.
+///
+/// Elements left once `setup` has passed are not asked anything: an app that
+/// stopped answering would hold each request for its whole timeout.
 unsafe fn scope_top_level(
     top_level: &mut Vec<AXUIElementRef>,
     pid: i32,
     wid: u32,
     ax_windows_error: Option<AXError>,
     enumeration: &mut AXEnumerationSummary,
+    setup: &SetupDeadline,
 ) -> ScopeDecision {
     let mut candidates: Vec<TopLevelCandidate> = top_level
         .iter()
-        .map(|&child| top_level_candidate(child))
+        .map(|&child| top_level_candidate(child, setup))
         .collect();
     enumeration.count_windows(&candidates);
     if !candidates
@@ -582,7 +704,7 @@ unsafe fn scope_top_level(
             .into_iter()
             .flat_map(|window| super::exact_target::attached_sheets(window))
         {
-            let candidate = top_level_candidate(sheet);
+            let candidate = top_level_candidate(sheet, setup);
             if candidate.ax_window_id == Some(wid)
                 && !candidates.iter().any(|c| c.ax_window_id == Some(wid))
             {
@@ -598,14 +720,18 @@ unsafe fn scope_top_level(
     })
 }
 
-unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
-    set_messaging_timeout(child);
+unsafe fn top_level_candidate(child: AXUIElementRef, setup: &SetupDeadline) -> TopLevelCandidate {
+    if setup.passed() {
+        return TopLevelCandidate::unread();
+    }
+    setup.bound(child);
     let [role, subrole, identifier] =
         copy_string_attrs(child, ["AXRole", "AXSubrole", "AXIdentifier"]);
     let role = role.unwrap_or_default();
     // Match AX window element → CGWindowID via private SPI. Only windows and
     // sheets carry one, so skip the round-trip elsewhere.
     let ax_window_id = if matches!(role.as_str(), "AXWindow" | "AXSheet") {
+        setup.bound(child);
         ax_get_window_id(child)
     } else {
         None
@@ -615,6 +741,58 @@ unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
         subrole,
         identifier,
         ax_window_id,
+        unread: false,
+    }
+}
+
+/// The app's focused window when it is a sheet attached to `wid` that the
+/// window's own `AXChildren` leave out (see [`FocusedSheet`]), retained for
+/// the caller to walk and release.
+///
+/// # Safety
+///
+/// `app_elem` must be the valid application element of the walked app.
+unsafe fn copy_detached_sheet(
+    app_elem: AXUIElementRef,
+    wid: u32,
+    setup: &SetupDeadline,
+) -> Option<AXUIElementRef> {
+    setup.bound(app_elem);
+    let window = copy_element_attr(app_elem, "AXFocusedWindow")?;
+    setup.bound(window);
+    let owner = super::exact_target::sheet_owner_within(window, &|element| setup.admit(element));
+    if owner != Some(wid) || setup.passed() {
+        CFRelease(window as CFTypeRef);
+        return None;
+    }
+    let listed_by_owner = match copy_element_attr(window, "AXParent") {
+        Some(parent) => {
+            setup.bound(parent);
+            let children = copy_children(parent);
+            let listed = children
+                .iter()
+                .any(|&child| CFEqual(child as CFTypeRef, window as CFTypeRef) != 0);
+            release_all(children);
+            set_messaging_timeout(parent);
+            CFRelease(parent as CFTypeRef);
+            listed
+        }
+        // The owner was found through the parent, so this is not expected;
+        // without the parent's children, leave the sheet to its window.
+        None => true,
+    };
+    if adds_focused_sheet(
+        FocusedSheet {
+            owner,
+            listed_by_owner,
+        },
+        wid,
+    ) {
+        set_messaging_timeout(window);
+        Some(window)
+    } else {
+        CFRelease(window as CFTypeRef);
+        None
     }
 }
 
@@ -719,11 +897,36 @@ unsafe fn walk_element(
 
     // Messaging timeouts are per AX object, not inherited from the application
     // element, so every descendant must be bounded before any attribute read.
-    set_messaging_timeout(element);
+    // Every request this walk makes of the element is bounded by what is left
+    // of the walk's time budget, so a slow app cannot hold the walk past its
+    // deadline; once the walk is done with it the element gets the ordinary
+    // timeout back for the actions taken on it later.
+    let _restore = RestoreMessagingTimeout(element);
 
     // One round trip for every attribute this node can need (see
-    // `super::batch`); the reads below only convert the reply.
-    let attrs = NodeAttributes::read(element);
+    // `super::batch`); the reads below only convert the reply. An app that
+    // did not answer is asked once more while time is left.
+    let read = |budget: &WalkBudget| {
+        set_messaging_timeout_within(element, budget);
+        NodeAttributes::read(element)
+    };
+    let mut attrs = read(budget);
+    if matches!(attrs, NodeAttributes::Unanswered) && !budget.expired() {
+        attrs = read(budget);
+    }
+    if matches!(attrs, NodeAttributes::Unanswered) && budget.time_limit().is_some() {
+        // In a timed read an element the app did not answer was not read:
+        // it counts among the unread and the read says it was cut short,
+        // rather than showing an empty row whose subtree silently
+        // disappeared. Without a time limit it stays an empty row.
+        budget.unread_for_timeout();
+        return;
+    }
+    // Children the app did not answer in time are missing from the tree, so
+    // the read says it was cut off rather than showing a childless element.
+    if budget.time_limit().is_some() && attrs.read_failed(NodeAttr::Children) {
+        budget.children_unread_for_timeout();
+    }
     let role = attrs
         .string(NodeAttr::Role)
         .unwrap_or_else(|| "AXUnknown".into());
@@ -788,7 +991,10 @@ unsafe fn walk_element(
     let advertised = layout_group_actions(
         &role,
         named,
-        super::actions::split(copy_action_names(element)),
+        super::actions::split({
+            set_messaging_timeout_within(element, budget);
+            copy_action_names(element)
+        }),
     );
 
     // Some native controls expose no AX action names but do expose a writable
@@ -797,9 +1003,10 @@ unsafe fn walk_element(
     // field but unable to call set_value on it. Probe writability only for the
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
-    let value_settable = advertised.is_empty()
-        && role_supports_value_addressing(&role)
-        && is_attribute_settable(element, "AXValue");
+    let value_settable = advertised.is_empty() && role_supports_value_addressing(&role) && {
+        set_messaging_timeout_within(element, budget);
+        is_attribute_settable(element, "AXValue")
+    };
     // A disabled control is still indexed and published with `enabled: false`:
     // enablement is state the caller needs to read (a form's Save button, a
     // toolbar item in a window that is not key), not a reason to hide the row.
@@ -814,7 +1021,8 @@ unsafe fn walk_element(
     let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
     let title = if is_actionable {
         title_or_title_element(title.as_deref(), description.as_deref(), || {
-            copy_title_element_text(element, AX_MESSAGING_TIMEOUT_SECONDS)
+            set_messaging_timeout_within(element, budget);
+            copy_title_element_text(element, messaging_timeout_for(budget.remaining()))
         })
     } else {
         title
@@ -1526,6 +1734,31 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("Selector"), "{rendered}");
+    }
+
+    #[test]
+    fn the_window_lookup_deadline_bounds_each_request_by_what_is_left() {
+        // An untimed read: no deadline, ordinary timeout.
+        let untimed = SetupDeadline::new(None);
+        assert!(!untimed.passed());
+        assert_eq!(untimed.timeout_now(), AX_MESSAGING_TIMEOUT_SECONDS);
+        // A timed read gets its timeout_ms plus one messaging timeout.
+        let timed = SetupDeadline::new(Some(std::time::Duration::from_millis(1000)));
+        let left = timed.0.unwrap().saturating_duration_since(Instant::now());
+        assert!(left > std::time::Duration::from_millis(2900));
+        assert!(left <= std::time::Duration::from_millis(3000));
+        assert!(!timed.passed());
+        assert_eq!(timed.timeout_now(), AX_MESSAGING_TIMEOUT_SECONDS);
+        // Close to the deadline each request gets only what is left.
+        let near = SetupDeadline(Some(Instant::now() + std::time::Duration::from_millis(500)));
+        assert!(near.timeout_now() <= 0.5 && near.timeout_now() > 0.3);
+        // Past it, requests get the shortest timeout and the lookup stops.
+        let past = SetupDeadline(Some(Instant::now() - std::time::Duration::from_millis(1)));
+        assert!(past.passed());
+        assert_eq!(past.timeout_now(), AX_MIN_BUDGETED_TIMEOUT_SECONDS);
+        // Past it, the sheet-owner walk asks nothing more: the element is
+        // not touched (a null one would be an error to bound).
+        assert!(!unsafe { past.admit(std::ptr::null_mut()) });
     }
 
     #[test]

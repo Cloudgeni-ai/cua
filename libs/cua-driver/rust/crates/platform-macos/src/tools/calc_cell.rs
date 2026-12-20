@@ -107,7 +107,7 @@ fn wait_for(mut check: impl FnMut() -> bool) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(POLL);
+        crate::timing::sleep(POLL);
     }
 }
 

@@ -500,7 +500,7 @@ fn wait_for_launch_signal<T>(
         let wait = poll_interval.min(deadline.saturating_duration_since(now));
 
         if callback_disconnected {
-            std::thread::sleep(wait);
+            crate::timing::sleep(wait);
             continue;
         }
 

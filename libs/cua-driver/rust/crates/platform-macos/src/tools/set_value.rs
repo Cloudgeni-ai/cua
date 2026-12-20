@@ -25,8 +25,9 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_url_attr,
-    kAXErrorSuccess, perform_action, set_number_attr, set_string_attr, AXUIElementRef,
+    copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_stringish_attr,
+    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_string_attr,
+    AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -264,6 +265,7 @@ impl Tool for SetValueTool {
                         pid,
                         window_id,
                         &value,
+                        ax_echo_surface,
                         webkit_field,
                     )
                 })
@@ -288,6 +290,10 @@ impl Tool for SetValueTool {
         };
 
         match result {
+            Ok(Ok(SetValueOutcome {
+                refusal: Some(refusal),
+                ..
+            })) => refusal_result(element_index, refusal),
             Ok(Ok(outcome)) if outcome.not_applied && !ax_echo_surface => {
                 let vcl = crate::input::pointer_toolkit::detect(pid)
                     == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
@@ -647,6 +653,23 @@ struct SetValueOutcome {
     /// The document's edited mark after the write; `None` outside a
     /// document or when the value did not move.
     document_edited: Option<bool>,
+    /// Why the write is refused rather than reported.
+    refusal: Option<Refusal>,
+}
+
+/// A write that ran but must be refused, with what the control holds now.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// The control did not take the value and read empty after the write (a
+    /// web number field given text that is not a number). `restored` when
+    /// the value it held before was written back.
+    Rejected { restored: bool },
+    /// The control kept its value, and the value lies outside its range, so
+    /// it was not stepped either. Nothing changed.
+    OutOfRange { min: f64, max: f64 },
+    /// The control kept its value, and stepping it toward the value stopped
+    /// short, leaving it at `now`.
+    SteppedShort { now: String },
 }
 
 fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
@@ -674,6 +697,7 @@ fn set_value_blocking(
     pid: i32,
     window_id: u32,
     value: &str,
+    web: bool,
     webkit_field: bool,
 ) -> anyhow::Result<SetValueOutcome> {
     let element = element_ptr as AXUIElementRef;
@@ -682,6 +706,7 @@ fn set_value_blocking(
 
     if role == "AXPopUpButton" {
         let element_title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
+        let subject = format!("AXPopUpButton [{element_index}] \"{element_title}\"");
         // Menu-item selection, not an AXValue write — no read-back to report.
         select_popup_option(
             element,
@@ -690,6 +715,7 @@ fn set_value_blocking(
             window_id,
             value,
             &element_title,
+            &subject,
         )
         .map(|detail| SetValueOutcome {
             detail,
@@ -698,60 +724,101 @@ fn set_value_blocking(
             changed: None,
             not_applied: false,
             document_edited: None,
+            refusal: None,
         })
     } else {
         // Default path: write AXValue directly. Numeric controls (AXSlider /
         // AXStepper) reject a CFString with -25201 and need a CFNumber; text
-        // fields take a CFString. Try numeric first when the value parses as a
-        // number, then fall back to a string write.
+        // fields take a CFString. A native control tries numeric first when the
+        // value parses as a number, then falls back to a string write.
         // Numeric target carried through so we can step toward it if the
         // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
         // write with -25200 yet exposes a readable AXValue + increment/decrement
         // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
+        // A text field takes text even when it reads as a number (a card's
+        // CVC "312"): Chrome accepts a CFNumber write to a web text field
+        // with success and ignores it, so the string write never ran.
+        let numeric_target = if takes_text(&role) {
+            None
+        } else {
+            value.trim().parse::<f64>().ok()
+        };
+        // Web content's number and range inputs take their value as text. A
+        // CFNumber written to a number field (Chrome's AXIncrementor) is
+        // taken with success and empties the field, and text with spaces
+        // around a number does too, so a number goes in as its trimmed text.
+        let number_first = numeric_target.is_some() && !web;
+        let written = if numeric_target.is_some() {
+            value.trim()
+        } else {
+            value
+        };
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
-        let before = unsafe { copy_string_attr(element, "AXValue") };
+        let before = read_value(element);
+        // Whether the value went in as a CFNumber, which some controls accept
+        // with success and ignore (Chrome's web fields).
+        let mut wrote_number = false;
         let err = match numeric_target {
-            Some(n) => {
+            Some(n) if number_first => {
                 let e = unsafe { set_number_attr(element, "AXValue", n) };
+                if e == kAXErrorSuccess {
+                    wrote_number = true;
+                    e
+                } else {
+                    unsafe { set_string_attr(element, "AXValue", written) }
+                }
+            }
+            Some(n) => {
+                let e = unsafe { set_string_attr(element, "AXValue", written) };
                 if e == kAXErrorSuccess {
                     e
                 } else {
-                    unsafe { set_string_attr(element, "AXValue", value) }
+                    let e = unsafe { set_number_attr(element, "AXValue", n) };
+                    wrote_number = e == kAXErrorSuccess;
+                    e
                 }
             }
-            None => unsafe { set_string_attr(element, "AXValue", value) },
+            None => unsafe { set_string_attr(element, "AXValue", written) },
         };
         if err == kAXErrorSuccess {
-            unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
-            let mut after = unsafe { copy_string_attr(element, "AXValue") };
-            let (mut verified, mut changed) = classify_write(
-                before.as_deref(),
-                after.as_deref(),
-                value,
-                numeric_target.is_some(),
-            );
-            // Some apps apply the write a moment later; give it a short
-            // settle before calling it not applied.
             let secure = unsafe { copy_string_attr(element, "AXSubrole") }.as_deref()
                 == Some("AXSecureTextField");
-            for _ in 0..NOT_APPLIED_REREADS {
-                if secure || !write_not_applied(verified, changed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                unsafe {
-                    crate::ax::enablement::flush_pending_web_updates_for_element(pid, element)
+            // Some apps apply the write a moment later; give it a short
+            // settle before calling it not applied.
+            let read_back = || {
+                let classify = || {
+                    // Chromium sends a hidden page's changes to the browser
+                    // only when asked (see `flush_pending_web_updates`).
+                    unsafe {
+                        crate::ax::enablement::flush_pending_web_updates_for_element(pid, element)
+                    };
+                    classify_write(
+                        before.as_deref(),
+                        read_value(element).as_deref(),
+                        value,
+                        numeric_target.is_some(),
+                    )
                 };
-                after = unsafe { copy_string_attr(element, "AXValue") };
-                (verified, changed) = classify_write(
-                    before.as_deref(),
-                    after.as_deref(),
-                    value,
-                    numeric_target.is_some(),
-                );
+                let mut outcome = classify();
+                if !secure && write_not_applied(outcome.0, outcome.1) {
+                    holds_soon(|| {
+                        outcome = classify();
+                        !write_not_applied(outcome.0, outcome.1)
+                    });
+                }
+                outcome
+            };
+            let (mut verified, mut changed) = read_back();
+            // A number the control took with success but did not show, or
+            // showed as something else (a web number or range input in
+            // Chrome empties), is written again as text.
+            if wrote_number
+                && verified != Some(true)
+                && unsafe { set_string_attr(element, "AXValue", written) } == kAXErrorSuccess
+            {
+                (verified, changed) = read_back();
             }
             // WebKit form fields ignore an AXValue write while they are not
             // the page's focused element and accept it once they are. Focus
@@ -761,29 +828,69 @@ fn set_value_blocking(
                 let focused =
                     unsafe { crate::ax::bindings::set_bool_attr_true(element, "AXFocused") };
                 if focused == kAXErrorSuccess
-                    && unsafe { set_string_attr(element, "AXValue", value) } == kAXErrorSuccess
+                    && unsafe { set_string_attr(element, "AXValue", written) } == kAXErrorSuccess
                 {
                     focused_retry = true;
-                    for _ in 0..NOT_APPLIED_REREADS {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        unsafe {
-                            crate::ax::enablement::flush_pending_web_updates_for_element(
-                                pid, element,
-                            )
-                        };
-                        after = unsafe { copy_string_attr(element, "AXValue") };
-                        (verified, changed) = classify_write(
-                            before.as_deref(),
-                            after.as_deref(),
-                            value,
-                            numeric_target.is_some(),
-                        );
-                        if !write_not_applied(verified, changed) {
-                            break;
+                    (verified, changed) = read_back();
+                }
+            }
+            // A control that took the write with success and kept its value
+            // (Chrome's range input ignores AXValue writes of either kind) is
+            // stepped there with its increment and decrement actions.
+            let mut stepped = false;
+            if let Some(target) = numeric_target {
+                if write_not_applied(verified, changed) {
+                    match step_or_refuse(element, target, before.as_deref()) {
+                        Stepping::Reached => {
+                            stepped = true;
+                            (verified, changed) = read_back();
                         }
+                        Stepping::Refused(refusal) => return Ok(refused(refusal)),
+                        Stepping::Unmoved => {}
                     }
                 }
             }
+            // A control that reads empty after a value it did not take was
+            // emptied by the write: put back what it held, and say so rather
+            // than report a write that lost the field's value.
+            if !secure
+                && verified == Some(false)
+                && left_empty(&role, value, read_value(element).as_deref())
+            {
+                let restored = match before.as_deref() {
+                    Some(previous) if !previous.trim().is_empty() => {
+                        // A native control took its number as a number.
+                        let err = match previous.trim().parse::<f64>() {
+                            Ok(n) if !web => unsafe { set_number_attr(element, "AXValue", n) },
+                            _ => unsafe { set_string_attr(element, "AXValue", previous) },
+                        };
+                        // Chrome may show it a moment later.
+                        let back = || {
+                            classify_write(None, read_value(element).as_deref(), previous, true).0
+                                == Some(true)
+                        };
+                        err == kAXErrorSuccess && (back() || holds_soon(back))
+                    }
+                    _ => false,
+                };
+                return Ok(SetValueOutcome {
+                    detail: String::new(),
+                    value: None,
+                    verified: Some(false),
+                    changed: None,
+                    not_applied: true,
+                    document_edited: None,
+                    refusal: Some(Refusal::Rejected { restored }),
+                });
+            }
+            // A native combo box shows the text as written, but its app acts
+            // on it (runs the box's action, takes it as the chosen item) only
+            // once it is confirmed, as Return in the box does.
+            let confirmed = confirms_combo_box(&role, web, verified, changed)
+                && unsafe { crate::ax::bindings::copy_action_names(element) }
+                    .iter()
+                    .any(|action| action == "AXConfirm")
+                && unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
             let suffix = match (verified, changed) {
                 (Some(true), Some(false)) => " Value already matched; write was idempotent.",
                 (Some(true), _) => "",
@@ -792,53 +899,241 @@ fn set_value_blocking(
             };
             // An AX write bypasses NSTextView's edit model, so a document is
             // not marked edited and would never save the new text (DS-07).
-            let document = if changed == Some(true) {
+            // Only text: marking sends the app keystrokes, which a native
+            // slider, stepper or checkbox (a number value) must not receive.
+            let text_value = unsafe { copy_string_attr(element, "AXValue") }.is_some();
+            let document = if changed == Some(true) && text_value {
                 unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, true) }
             } else {
                 crate::document_edit::DocumentEdited::NotADocument
             };
             Ok(SetValueOutcome {
                 detail: format!(
-                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{}",
-                    if focused_retry {
+                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{}{}",
+                    if stepped {
+                        " via AXIncrement/AXDecrement stepping"
+                    } else if focused_retry {
                         " after focusing it (the first write was not applied)"
+                    } else {
+                        ""
+                    },
+                    if confirmed {
+                        " Confirmed it with AXConfirm, as Return would."
                     } else {
                         ""
                     },
                     document.note()
                 ),
-                value: after,
+                // The text the field holds, for the settle watch (which reads
+                // the same attribute); a number reads as none.
+                value: unsafe { copy_string_attr(element, "AXValue") },
                 verified,
                 changed,
                 // A secure text field reads back empty or masked, so its
                 // read-back proves nothing either way.
                 not_applied: !secure && write_not_applied(verified, changed),
                 document_edited: document.structured(),
+                refusal: None,
             })
         } else if let Some(target) = numeric_target {
             // Both direct writes failed for a numeric target — fall back to
             // stepping the control via AXIncrement / AXDecrement actions.
-            if step_to_value(element, target) {
-                let after = unsafe { copy_string_attr(element, "AXValue") };
-                let (verified, changed) =
-                    classify_write(before.as_deref(), after.as_deref(), value, true);
-                Ok(SetValueOutcome {
-                    detail: format!(
-                        "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
-                    ),
-                    value: after,
-                    verified,
-                    changed,
-                    not_applied: false,
-                    document_edited: None,
-                })
-            } else {
-                anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
+            match step_or_refuse(element, target, before.as_deref()) {
+                Stepping::Refused(refusal) => return Ok(refused(refusal)),
+                Stepping::Unmoved => {
+                    anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
+                }
+                Stepping::Reached => {}
             }
+            let after = read_value(element);
+            let (verified, changed) =
+                classify_write(before.as_deref(), after.as_deref(), value, true);
+            Ok(SetValueOutcome {
+                detail: format!(
+                    "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
+                ),
+                value: unsafe { copy_string_attr(element, "AXValue") },
+                verified,
+                changed,
+                not_applied: false,
+                document_edited: None,
+                refusal: None,
+            })
         } else {
             anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
         }
     }
+}
+
+/// An element's AXValue as text: a CFString as-is, a CFNumber (a native
+/// slider's or stepper's value) as its number, so a numeric write reads back.
+fn read_value(element: AXUIElementRef) -> Option<String> {
+    let value = unsafe { copy_stringish_attr(element, "AXValue") }?.state_value;
+    // A number that is not finite (a slider that reads NaN) says nothing
+    // about where the control is: it is unreadable, not a value that two
+    // reads can compare equal or unequal. Text that reads "NaN" is text.
+    if not_a_finite_number(&value) && unsafe { copy_string_attr(element, "AXValue") }.is_none() {
+        return None;
+    }
+    Some(value)
+}
+
+/// Whether a value read as a number is NaN or infinite.
+fn not_a_finite_number(value: &str) -> bool {
+    value.trim().parse::<f64>().is_ok_and(|n| !n.is_finite())
+}
+
+/// Roles whose AXValue is text, written as a CFString whatever it reads like.
+fn takes_text(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXSecureTextField"
+    )
+}
+
+/// Whether a write is followed by `AXConfirm`: a native (not web) combo box
+/// whose new value the read-back shows.
+fn confirms_combo_box(
+    role: &str,
+    web: bool,
+    verified: Option<bool>,
+    changed: Option<bool>,
+) -> bool {
+    role == "AXComboBox" && !web && verified == Some(true) && changed == Some(true)
+}
+
+/// Whether a write of `requested` left a control that holds a number or a
+/// setting (not text) reading empty: the control refused the value and the
+/// write emptied it. A text field may legitimately read empty, and an
+/// unreadable value says nothing.
+fn left_empty(role: &str, requested: &str, after: Option<&str>) -> bool {
+    !takes_text(role)
+        && !requested.trim().is_empty()
+        && after.is_some_and(|after| after.trim().is_empty())
+}
+
+fn refused(refusal: Refusal) -> SetValueOutcome {
+    SetValueOutcome {
+        detail: String::new(),
+        value: None,
+        verified: Some(false),
+        changed: None,
+        not_applied: true,
+        document_edited: None,
+        refusal: Some(refusal),
+    }
+}
+
+/// The result of a write that ran but is refused. `write_not_applied` always
+/// means the control holds what it held before: nothing changed.
+/// The message never repeats the value: it may be a secret, such as a PIN in a
+/// number field.
+fn refusal_result(element_index: usize, refusal: Refusal) -> ToolResult {
+    let (message, code, effect) = match refusal {
+        Refusal::Rejected { restored: true } => (
+            format!(
+                "set_value did not take: element [{element_index}] refused the value and read \
+                 empty after the write. Its previous value was put back, so nothing changed. \
+                 Give it a value it accepts (a number field takes a plain number such as 42 or \
+                 7.5)."
+            ),
+            "write_not_applied",
+            "not_applied",
+        ),
+        Refusal::Rejected { restored: false } => (
+            format!(
+                "set_value did not take: element [{element_index}] refused the value and read \
+                 empty after the write. It is now empty. Give it a value it accepts (a number \
+                 field takes a plain number such as 42 or 7.5)."
+            ),
+            "write_cleared",
+            "cleared",
+        ),
+        Refusal::OutOfRange { min, max } => (
+            format!(
+                "set_value did not take: the value is outside the range of element \
+                 [{element_index}] ({min} to {max}), so nothing changed. Give it a value in \
+                 that range."
+            ),
+            "write_not_applied",
+            "not_applied",
+        ),
+        Refusal::SteppedShort { now } => (
+            format!(
+                "set_value did not reach the value: element [{element_index}] took no direct \
+                 value write, so it was stepped toward the value with its increment and \
+                 decrement actions, and it stopped short. It now reads {now}, not the value it \
+                 had before."
+            ),
+            "value_not_reached",
+            "partial",
+        ),
+    };
+    ToolResult::error(message).with_structured(serde_json::json!({
+        "code": code,
+        "path": "ax",
+        "verified": false,
+        "effect": effect,
+    }))
+}
+
+enum Stepping {
+    /// The control reached the value.
+    Reached,
+    /// The control did not move.
+    Unmoved,
+    Refused(Refusal),
+}
+
+/// Step a control that kept its value toward `target`, refusing up front a
+/// value outside the range it reports, and reporting where it stopped when
+/// it moved but did not get there.
+fn step_or_refuse(element: AXUIElementRef, target: f64, before: Option<&str>) -> Stepping {
+    let min = unsafe { copy_number_attr(element, "AXMinValue") };
+    let max = unsafe { copy_number_attr(element, "AXMaxValue") };
+    if let Some((min, max)) = outside_range(target, min, max) {
+        return Stepping::Refused(Refusal::OutOfRange { min, max });
+    }
+    if step_to_value(element, target) {
+        return Stepping::Reached;
+    }
+    match read_value(element) {
+        Some(now) if moved(before, &now) => Stepping::Refused(Refusal::SteppedShort { now }),
+        _ => Stepping::Unmoved,
+    }
+}
+
+/// The range `target` lies outside of, when the control reports a real one
+/// (Chrome reports 0 to 0 for a number field without limits).
+fn outside_range(target: f64, min: Option<f64>, max: Option<f64>) -> Option<(f64, f64)> {
+    match (min, max) {
+        (Some(min), Some(max)) if min < max && (target < min || target > max) => Some((min, max)),
+        _ => None,
+    }
+}
+
+/// Whether a control that read `before` reads something else `now`.
+fn moved(before: Option<&str>, now: &str) -> bool {
+    before.is_some_and(|before| classify_write(None, Some(now), before, true).0 != Some(true))
+}
+
+/// How long an unchanged value is re-read before it counts as not applied,
+/// and how often. Chrome shows a write a few milliseconds later; polling
+/// returns as soon as it does instead of sleeping a fixed 100 ms.
+const NOT_APPLIED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+const NOT_APPLIED_POLL: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Re-check `holds` every [`NOT_APPLIED_POLL`] until it does or
+/// [`NOT_APPLIED_SETTLE`] passes. The first check comes after one poll.
+fn holds_soon(mut holds: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + NOT_APPLIED_SETTLE;
+    while std::time::Instant::now() < deadline {
+        crate::timing::sleep(NOT_APPLIED_POLL);
+        if holds() {
+            return true;
+        }
+    }
+    false
 }
 
 /// How long a written field must keep its read-back value before the result
@@ -893,7 +1188,7 @@ fn watch_field_settle(
     let _ = std::thread::Builder::new()
         .name("cua-field-settle".into())
         .spawn(move || loop {
-            std::thread::sleep(FIELD_POLL);
+            crate::timing::sleep(FIELD_POLL);
             if flag.strong_count() == 0 {
                 return;
             }
@@ -911,9 +1206,6 @@ fn watch_field_settle(
 
 /// How often [`watch_field_settle`] re-reads the field.
 const FIELD_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-
-/// Re-reads (100 ms apart) before an unchanged value counts as not applied.
-const NOT_APPLIED_REREADS: usize = 3;
 
 /// The read-back did not match and the value did not move: the app accepted
 /// the accessibility write (LibreOffice Calc cells do) but did not apply it.
@@ -993,6 +1285,9 @@ fn classify_write(
 
 // ── AXIncrement / AXDecrement stepping fallback ──────────────────────────────
 
+/// How long one AXIncrement or AXDecrement may take to show in AXValue.
+const STEP_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Step a numeric control toward `target` using its `AXIncrement` /
 /// `AXDecrement` actions. Used only when direct `AXValue` writes are rejected
 /// (notably SwiftUI's `AXSlider`, which exposes a readable-but-unsettable
@@ -1003,8 +1298,8 @@ fn classify_write(
 fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
     // Can't target precisely without feedback — bail if AXValue is unreadable.
     let mut current = match unsafe { copy_number_attr(element, "AXValue") } {
-        Some(v) => v,
-        None => return false,
+        Some(v) if v.is_finite() => v,
+        _ => return false,
     };
 
     // Half of the last observed step. Start near-zero so we never declare the
@@ -1027,9 +1322,21 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
         };
         let _ = unsafe { perform_action(element, action) };
 
-        let next = match unsafe { copy_number_attr(element, "AXValue") } {
-            Some(v) => v,
-            None => return false,
+        // Chrome shows a web range input's new value a moment after the
+        // action, so give each step a short while to show.
+        let deadline = std::time::Instant::now() + STEP_SETTLE;
+        let next = loop {
+            // A value that stops reading as a finite number cannot be steered
+            // by: NaN never equals the last value, so it would look like a
+            // step every time and run the control to its end.
+            let next = match unsafe { copy_number_attr(element, "AXValue") } {
+                Some(v) if v.is_finite() => v,
+                _ => return false,
+            };
+            if next != current || std::time::Instant::now() >= deadline {
+                break next;
+            }
+            crate::timing::sleep(std::time::Duration::from_millis(10));
         };
 
         // The action didn't move the value — the control can't be stepped (or
@@ -1056,7 +1363,8 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
 const POPUP_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Consecutive unchanged polls that mean the menu has finished filling in.
 const POPUP_STABLE_POLLS: u32 = 3;
-/// How long a dismissed menu may take to close before Escape is sent.
+/// How long a dismissed menu may take to close, after `AXCancel` and again
+/// after Escape.
 const POPUP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 const POPUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 /// AX messaging timeout while opening the menu. The target app enters its
@@ -1070,6 +1378,9 @@ struct PopupOption {
     element: AXUIElementRef,
     title: String,
     value: String,
+    /// Read from a menu found open outside the button (see
+    /// [`anchored_open_menu`]) rather than from the button's own children.
+    outside: bool,
 }
 
 /// Release every retained option.
@@ -1081,9 +1392,10 @@ fn release_options(options: &[PopupOption]) {
 
 /// The popup's options as AX exposes them: its direct children, or, when a
 /// child is an `AXMenu` (AppKit `NSPopUpButton`, Chromium `<select>`), that
-/// menu's `AXMenuItem` children. Menus without items yield nothing, so an
-/// unopened popup reads as empty instead of as one untitled option.
-fn popup_options(popup: AXUIElementRef) -> Vec<PopupOption> {
+/// menu's `AXMenuItem` children, or else the items of the menu it has open
+/// elsewhere (see [`anchored_open_menu`]). Menus without items yield nothing,
+/// so an unopened popup reads as empty instead of as one untitled option.
+fn popup_options(popup: AXUIElementRef, pid: i32) -> Vec<PopupOption> {
     let mut options = Vec::new();
     for child in unsafe { copy_children(popup) } {
         let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
@@ -1097,7 +1409,281 @@ fn popup_options(popup: AXUIElementRef) -> Vec<PopupOption> {
         }
     }
     options.retain(|option| !(option.title.is_empty() && option.value.is_empty()));
+    if options.is_empty() {
+        if let Some(menu) = anchored_open_menu(popup, pid) {
+            for item in unsafe { copy_children(menu) } {
+                options.push(PopupOption {
+                    outside: true,
+                    ..describe_option(item)
+                });
+            }
+            unsafe { CFRelease(menu as _) };
+            options.retain(|option| !(option.title.is_empty() && option.value.is_empty()));
+        }
+    }
     options
+}
+
+/// How far, in points, the middle of an open menu's chosen item may lie
+/// outside its pop-up button's frame and still be over the button.
+const CHOSEN_ITEM_SLACK: f64 = 4.0;
+
+/// How many of a pop-up button's ancestors are searched for the menu it has
+/// open, up to its window.
+const MENU_HOLDER_DEPTH: usize = 16;
+
+/// What an open menu's item reads, for telling whose menu it is.
+struct MenuItemFacts {
+    title: String,
+    value: String,
+    selected: Option<bool>,
+    /// Whether the item carries a mark (`AXMenuItemMarkChar`): the check a
+    /// pop-up button's menu puts on the option the button shows.
+    marked: bool,
+    /// `[x, y, width, height]` in screen points.
+    frame: Option<[f64; 4]>,
+}
+
+/// The item an open menu has chosen: its one marked item, or, in a menu that
+/// marks none, its one selected item. `AXSelected` follows the highlight,
+/// which the pointer or the arrow keys move off the chosen option while the
+/// menu stays open; the mark stays on the option the button shows.
+fn chosen_item(items: &[MenuItemFacts]) -> Option<&MenuItemFacts> {
+    let marked: Vec<&MenuItemFacts> = items.iter().filter(|item| item.marked).collect();
+    let candidates = if marked.is_empty() {
+        items
+            .iter()
+            .filter(|item| item.selected == Some(true))
+            .collect()
+    } else {
+        marked
+    };
+    match candidates.as_slice() {
+        [chosen] => Some(chosen),
+        _ => None,
+    }
+}
+
+/// Whether an open menu listing `items` is the menu of the pop-up button with
+/// frame `popup` that shows `shown`.
+///
+/// AppKit lays a pop-up button's menu over the button with the chosen item
+/// (the option the button shows, marked, and the one item reading selected
+/// as the menu opens; see [`chosen_item`]) on top of it. So the menu is the
+/// button's only when its chosen item is the option the button shows and
+/// lies over the button. A menu merely lying over the button (the tall open
+/// menu of a select just above it, a context menu) is not: its chosen item
+/// names another value, lies elsewhere, or there is none.
+fn menu_is_the_buttons(popup: [f64; 4], shown: &str, items: &[MenuItemFacts]) -> bool {
+    let Some(chosen) = chosen_item(items) else {
+        return false;
+    };
+    let Some([x, y, width, height]) = chosen.frame else {
+        return false;
+    };
+    let [px, py, pwidth, pheight] = popup;
+    let middle = y + height / 2.0;
+    (already_selected(shown, &chosen.title) || already_selected(shown, &chosen.value))
+        && width > 0.0
+        && height > 0.0
+        && middle >= py - CHOSEN_ITEM_SLACK
+        && middle <= py + pheight + CHOSEN_ITEM_SLACK
+        && x < px + pwidth
+        && x + width > px
+}
+
+/// Where a pop-up button's menu may be open outside its own children, each
+/// retained: the button's ancestors up to its window, and the application.
+fn menu_holders(popup: AXUIElementRef, pid: i32) -> Vec<AXUIElementRef> {
+    let mut holders = Vec::new();
+    let mut current = popup;
+    for _ in 0..MENU_HOLDER_DEPTH {
+        let Some(parent) = (unsafe { crate::ax::bindings::copy_element_attr(current, "AXParent") })
+        else {
+            break;
+        };
+        holders.push(parent);
+        current = parent;
+        if unsafe { copy_string_attr(parent, "AXRole") }.as_deref() == Some("AXWindow") {
+            break;
+        }
+    }
+    let app = unsafe { crate::ax::bindings::AXUIElementCreateApplication(pid) };
+    if !app.is_null() {
+        holders.push(app);
+    }
+    holders
+}
+
+/// Every menu open outside the pop-up button's own children (see
+/// [`menu_holders`]), each retained.
+///
+/// WebKit lists a web `<select>`'s open menu among the children of one of the
+/// button's ancestors (the menu itself names no parent), not under the
+/// button, and the button reports `AXExpanded` false all the while; other
+/// apps hang such a menu off the application.
+fn open_menus(popup: AXUIElementRef, pid: i32) -> Vec<AXUIElementRef> {
+    let mut menus = Vec::new();
+    for holder in menu_holders(popup, pid) {
+        unsafe {
+            crate::ax::bindings::AXUIElementSetMessagingTimeout(holder, POPUP_PRESS_TIMEOUT_SECONDS)
+        };
+        for child in unsafe { copy_children(holder) } {
+            if unsafe { copy_string_attr(child, "AXRole") }.as_deref() == Some("AXMenu") {
+                menus.push(child);
+            } else {
+                unsafe { CFRelease(child as _) };
+            }
+        }
+        unsafe { CFRelease(holder as _) };
+    }
+    menus
+}
+
+fn menu_item_facts(menu: AXUIElementRef) -> Vec<MenuItemFacts> {
+    unsafe { copy_children(menu) }
+        .into_iter()
+        .map(|item| unsafe {
+            crate::ax::bindings::AXUIElementSetMessagingTimeout(item, POPUP_PRESS_TIMEOUT_SECONDS);
+            let facts = MenuItemFacts {
+                title: copy_string_attr(item, "AXTitle").unwrap_or_default(),
+                value: copy_string_attr(item, "AXValue").unwrap_or_default(),
+                selected: copy_bool_attr(item, "AXSelected"),
+                marked: copy_string_attr(item, "AXMenuItemMarkChar")
+                    .is_some_and(|mark| !mark.trim().is_empty()),
+                frame: crate::ax::bindings::element_screen_rect(item),
+            };
+            CFRelease(item as _);
+            facts
+        })
+        .collect()
+}
+
+/// The menu a pop-up button has open outside its own children (see
+/// [`open_menus`]), retained: the one [`menu_is_the_buttons`] says is its.
+fn anchored_open_menu(popup: AXUIElementRef, pid: i32) -> Option<AXUIElementRef> {
+    let popup_frame = unsafe { crate::ax::bindings::element_screen_rect(popup) }?;
+    let shown = unsafe { copy_string_attr(popup, "AXValue") }.unwrap_or_default();
+    let mut found = None;
+    for menu in open_menus(popup, pid) {
+        if found.is_none() && menu_is_the_buttons(popup_frame, &shown, &menu_item_facts(menu)) {
+            found = Some(menu);
+        } else {
+            unsafe { CFRelease(menu as _) };
+        }
+    }
+    found
+}
+
+/// The entries of `now` that are not in `before`, by `same`.
+fn opened_since<E: Copy>(before: &[E], now: &[E], same: impl Fn(E, E) -> bool) -> Vec<E> {
+    now.iter()
+        .copied()
+        .filter(|menu| !before.iter().any(|earlier| same(*earlier, *menu)))
+        .collect()
+}
+
+fn same_element(a: AXUIElementRef, b: AXUIElementRef) -> bool {
+    unsafe {
+        core_foundation::base::CFEqual(
+            a as core_foundation::base::CFTypeRef,
+            b as core_foundation::base::CFTypeRef,
+        ) != 0
+    }
+}
+
+fn release_elements(elements: &[AXUIElementRef]) {
+    for element in elements {
+        unsafe { CFRelease(*element as _) };
+    }
+}
+
+/// Close every menu open outside the popup now that was not open in
+/// `before` (from [`open_menus`] before this call opened the popup's menu):
+/// one this call opened but could not tell for the popup's, which
+/// [`dismiss_popup_menu`] leaves alone. `AXCancel` first, then Escape only
+/// when WindowServer still shows a menu window that was not on screen in
+/// `windows_before`. Returns whether the menus are seen closed.
+fn close_menus_opened_since(
+    popup: AXUIElementRef,
+    pid: i32,
+    before: &[AXUIElementRef],
+    windows_before: Option<&[u32]>,
+) -> bool {
+    let still_open = || {
+        let now = open_menus(popup, pid);
+        let opened = !opened_since(before, &now, same_element).is_empty();
+        release_elements(&now);
+        opened
+    };
+    let now = open_menus(popup, pid);
+    let opened = opened_since(before, &now, same_element);
+    for menu in &opened {
+        let _ = unsafe { perform_action(*menu, "AXCancel") };
+    }
+    let any_opened = !opened.is_empty();
+    release_elements(&now);
+    if !any_opened {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + POPUP_CLOSE_TIMEOUT;
+    while still_open() {
+        if std::time::Instant::now() >= deadline {
+            let menu_windows =
+                windows_before.and_then(|before| crate::windows::new_menu_windows(pid, before));
+            return match lingering_menu(menu_windows) {
+                LingeringMenu::Closed => true,
+                LingeringMenu::Unknown => false,
+                // The Escape goes to the app, not to the menu: only a menu
+                // window really on screen makes it land on the menu rather
+                // than in the app's key window.
+                LingeringMenu::Open => {
+                    let _ = crate::input::keyboard::press_key_no_auth(pid, "escape", &[]);
+                    windows_before
+                        .and_then(|before| crate::windows::wait_for_new_menus_closed(pid, before))
+                        == Some(true)
+                }
+            };
+        }
+        crate::timing::sleep(POPUP_POLL_INTERVAL);
+    }
+    true
+}
+
+/// A menu element that outlasted `AXCancel`, as WindowServer shows it.
+#[derive(Debug, PartialEq, Eq)]
+enum LingeringMenu {
+    /// A menu window opened since is on screen: Escape reaches the menu.
+    Open,
+    /// No menu window opened since is on screen: the menu closed and only its
+    /// accessibility element lingers. Escape would reach the app's window.
+    Closed,
+    /// The window list could not be read: send nothing, say so.
+    Unknown,
+}
+
+/// [`LingeringMenu`] from the count of menu windows on screen that were not
+/// before the call (`None` when unknown).
+fn lingering_menu(new_menu_windows: Option<usize>) -> LingeringMenu {
+    match new_menu_windows {
+        Some(0) => LingeringMenu::Closed,
+        Some(_) => LingeringMenu::Open,
+        None => LingeringMenu::Unknown,
+    }
+}
+
+/// Appended to a refusal when a menu the call opened could not be seen to
+/// close.
+const MENU_MAY_STILL_BE_OPEN: &str = " A menu it opened may still be open.";
+
+/// `suffix` for a message that does not end its last sentence: it ends it
+/// first, and adds nothing when there is nothing to add.
+fn after_sentence(suffix: &str) -> String {
+    if suffix.is_empty() {
+        String::new()
+    } else {
+        format!(".{suffix}")
+    }
 }
 
 fn describe_option(element: AXUIElementRef) -> PopupOption {
@@ -1105,6 +1691,30 @@ fn describe_option(element: AXUIElementRef) -> PopupOption {
         element,
         title: unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default(),
         value: unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default(),
+        outside: false,
+    }
+}
+
+/// How long a pop-up button may take to show the option whose menu item was
+/// pressed.
+const POPUP_VALUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Whether the pop-up button comes to show the option titled `title` (or
+/// valued `value`) within [`POPUP_VALUE_TIMEOUT`]. A button whose value cannot
+/// be read is taken at its word, as before.
+fn popup_shows_option(popup: AXUIElementRef, title: &str, value: &str) -> bool {
+    let deadline = std::time::Instant::now() + POPUP_VALUE_TIMEOUT;
+    loop {
+        let Some(shown) = (unsafe { copy_string_attr(popup, "AXValue") }) else {
+            return true;
+        };
+        if already_selected(&shown, title) || already_selected(&shown, value) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        crate::timing::sleep(POPUP_POLL_INTERVAL);
     }
 }
 
@@ -1124,6 +1734,13 @@ fn option_pairs(options: &[PopupOption]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether a popup whose value reads `current` already shows `value`, by the
+/// same rule an option is matched with.
+fn already_selected(current: &str, value: &str) -> bool {
+    !value.trim().is_empty()
+        && matching_option(&[(current.to_owned(), String::new())], value).is_some()
+}
+
 fn describe_available(options: &[PopupOption]) -> String {
     options
         .iter()
@@ -1139,10 +1756,21 @@ fn describe_available(options: &[PopupOption]) -> String {
         .join(", ")
 }
 
-/// Whether the popup's menu is open right now: an `AXMenu` child that already
-/// lists items. A closed AppKit popup has an empty `AXMenu` (or none), and a
-/// closed Chromium popup lists only its selected item directly.
-fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
+/// Whether the popup's menu is open right now.
+///
+/// A popup that reports `AXExpanded` says so itself. A Chromium `<select>`
+/// does, and has to be asked: once its menu has been opened, it keeps
+/// listing the items under an `AXMenu` after the menu closes. A WebKit
+/// `<select>` reports false even while its menu, hung elsewhere, is open, so
+/// a popup reading false is open when such a menu lies over it. Otherwise an
+/// `AXMenu` child that already lists items is an open menu: a closed AppKit
+/// popup has an empty `AXMenu` (or none).
+fn popup_menu_is_open(popup: AXUIElementRef, pid: i32) -> bool {
+    match unsafe { copy_bool_attr(popup, "AXExpanded") } {
+        Some(true) => return true,
+        Some(false) => return has_anchored_open_menu(popup, pid),
+        None => {}
+    }
     let mut open = false;
     for child in unsafe { copy_children(popup) } {
         if unsafe { copy_string_attr(child, "AXRole") }.as_deref() == Some("AXMenu") {
@@ -1154,13 +1782,18 @@ fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
         }
         unsafe { CFRelease(child as _) };
     }
-    open
+    open || has_anchored_open_menu(popup, pid)
 }
 
-/// Close a menu this call opened, without choosing anything. `AXCancel` is
-/// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
-/// to the app (the open menu is what receives it).
-fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
+fn has_anchored_open_menu(popup: AXUIElementRef, pid: i32) -> bool {
+    anchored_open_menu(popup, pid)
+        .map(|menu| unsafe { CFRelease(menu as _) })
+        .is_some()
+}
+
+/// Send `AXCancel` to the popup's menu, under it or open over it: closes an
+/// open AppKit or WebKit menu, and does nothing to one that is closed.
+fn cancel_popup_menu(popup: AXUIElementRef, pid: i32) {
     for child in unsafe { copy_children(popup) } {
         let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
         if role == "AXMenu" {
@@ -1168,15 +1801,178 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
         }
         unsafe { CFRelease(child as _) };
     }
-    let deadline = std::time::Instant::now() + POPUP_CLOSE_TIMEOUT;
-    while popup_menu_is_open(popup) {
-        if std::time::Instant::now() >= deadline {
-            let _ = crate::input::keyboard::press_key_no_auth(pid, "escape", &[]);
-            std::thread::sleep(POPUP_CLOSE_TIMEOUT);
-            return;
-        }
-        std::thread::sleep(POPUP_POLL_INTERVAL);
+    if let Some(menu) = anchored_open_menu(popup, pid) {
+        let _ = unsafe { perform_action(menu, "AXCancel") };
+        unsafe { CFRelease(menu as _) };
     }
+}
+
+/// Close a menu this call opened, without choosing anything. `AXCancel` is
+/// enough for AppKit; Chromium's menu ignores it, so it gets Escape sent to
+/// the app (the open menu is what receives it). A popup that reports
+/// `AXExpanded` is a Chromium `<select>`: it gets Escape at once when it
+/// reads expanded, instead of after waiting out `AXCancel`, and nothing when
+/// it reads closed with no menu open over it (a WebKit `<select>` reads
+/// closed with its menu open). Any other popup gets `AXCancel` (harmless when
+/// closed) and falls back to Escape when its menu is still open after that.
+fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
+    match unsafe { copy_bool_attr(popup, "AXExpanded") } {
+        Some(false) if !has_anchored_open_menu(popup, pid) => return,
+        Some(true) => {}
+        _ => {
+            cancel_popup_menu(popup, pid);
+            if popup_menu_closes(popup, pid) {
+                return;
+            }
+        }
+    }
+    let _ = crate::input::keyboard::press_key_no_auth(pid, "escape", &[]);
+    popup_menu_closes(popup, pid);
+}
+
+/// Poll until the popup's menu reads closed, for at most
+/// `POPUP_CLOSE_TIMEOUT`. Returns whether it closed.
+fn popup_menu_closes(popup: AXUIElementRef, pid: i32) -> bool {
+    let deadline = std::time::Instant::now() + POPUP_CLOSE_TIMEOUT;
+    loop {
+        if !popup_menu_is_open(popup, pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        crate::timing::sleep(POPUP_POLL_INTERVAL);
+    }
+}
+
+/// Whether a popup belongs to a Chromium renderer (Chrome-family browsers and
+/// Electron apps), whose `<select>` menu is a native popup.
+fn is_chromium_popup_owner(pid: i32) -> bool {
+    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
+    super::type_text::is_chromium_identity(&bundle_id)
+        || crate::browser::electron_js::ElectronJs::is_electron(pid)
+}
+
+/// How long after an option was pressed a Chromium `<select>` may take to
+/// open its menu again.
+const MENU_REOPEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether the popup's menu is open after one of its options was pressed.
+/// A Chromium `<select>` closes its menu on the choice and opens it again a
+/// moment later, so its popup is watched for a short while; any other
+/// popup's menu closes on the press, and is read once.
+fn menu_left_open(popup: AXUIElementRef, pid: i32) -> bool {
+    if !is_chromium_popup_owner(pid) {
+        return popup_menu_is_open(popup, pid);
+    }
+    let deadline = std::time::Instant::now() + MENU_REOPEN_WINDOW;
+    loop {
+        if popup_menu_is_open(popup, pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        crate::timing::sleep(POPUP_POLL_INTERVAL);
+    }
+}
+
+/// The pop-up button `element` is an option of, retained: an `AXMenuItem`
+/// that is the button's own child (a closed Chromium `<select>` lists the
+/// option it shows so) or an item of the `AXMenu` under it (its open menu).
+pub(super) fn popup_of_option(element: AXUIElementRef) -> Option<AXUIElementRef> {
+    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXMenuItem") {
+        return None;
+    }
+    let mut current = unsafe { crate::ax::bindings::copy_element_attr(element, "AXParent") }?;
+    for _ in 0..2 {
+        match unsafe { copy_string_attr(current, "AXRole") }.as_deref() {
+            Some("AXPopUpButton") => return Some(current),
+            Some("AXMenu") => {
+                let parent = unsafe { crate::ax::bindings::copy_element_attr(current, "AXParent") };
+                unsafe { CFRelease(current as _) };
+                current = parent?;
+            }
+            _ => break,
+        }
+    }
+    unsafe { CFRelease(current as _) };
+    None
+}
+
+/// How a choice through an option names its pop-up button: by its title, or
+/// by its accessibility description when it has no title (an AppKit pop-up
+/// labelled for accessibility), or by role alone.
+fn popup_option_subject(title: &str, description: Option<&str>, item_index: usize) -> String {
+    let name = Some(title.trim())
+        .filter(|name| !name.is_empty())
+        .or_else(|| description.map(str::trim).filter(|name| !name.is_empty()));
+    match name {
+        Some(name) => format!("the AXPopUpButton \"{name}\" of menu item [{item_index}]"),
+        None => format!("the AXPopUpButton of menu item [{item_index}]"),
+    }
+}
+
+/// What a press on an option of a pop-up button does: it chooses that option
+/// on the button, as `set_value` with the option's text does. `None` when
+/// `item` is no pop-up button's option, or has no text to choose it by.
+///
+/// Pressing the item itself is not safe for a Chromium `<select>`: the press
+/// both chooses the option and toggles the menu, so an item of its open menu
+/// leaves the menu open again, and the one item a closed `<select>` lists
+/// (the option it shows) opens the menu, raising the browser window, and can
+/// take the browser down.
+pub(super) fn choose_popup_option_item(
+    item: AXUIElementRef,
+    item_index: usize,
+    pid: i32,
+    window_id: u32,
+) -> Option<ToolResult> {
+    let title = unsafe { copy_string_attr(item, "AXTitle") }.unwrap_or_default();
+    let wanted = if title.trim().is_empty() {
+        unsafe { copy_string_attr(item, "AXValue") }.unwrap_or_default()
+    } else {
+        title
+    };
+    if wanted.trim().is_empty() {
+        return None;
+    }
+    let popup = popup_of_option(item)?;
+    let popup_title = unsafe { copy_string_attr(popup, "AXTitle") }.unwrap_or_default();
+    let subject = popup_option_subject(
+        &popup_title,
+        unsafe { copy_string_attr(popup, "AXDescription") }.as_deref(),
+        item_index,
+    );
+    let chosen = select_popup_option(
+        popup,
+        item_index,
+        pid,
+        window_id,
+        &wanted,
+        &popup_title,
+        &subject,
+    );
+    let shown = unsafe { copy_string_attr(popup, "AXValue") };
+    unsafe { CFRelease(popup as _) };
+    Some(match chosen {
+        Ok(detail) => {
+            let confirmed = shown
+                .as_deref()
+                .is_some_and(|s| already_selected(s, &wanted));
+            let mut structured = serde_json::json!({
+                "path": "ax",
+                "verified": confirmed,
+                "effect": if confirmed { "confirmed" } else { "unverifiable" },
+            });
+            // The button read back showing the option is the proof.
+            if confirmed {
+                structured["evidence"] = serde_json::json!([{ "kind": "accessibility_readback" }]);
+            }
+            ToolResult::text(detail).with_structured(structured)
+        }
+        Err(error) => ToolResult::error(format!("click: {error}")),
+    })
 }
 
 /// Whether pressing `element` would open a Chromium or Electron `<select>`
@@ -1184,12 +1980,101 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
 /// browser's own toolbar popups have no web-area ancestor and do not match.
 pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
-        && super::type_text::is_chromium_embedder(pid)
+        && is_chromium_popup_owner(pid)
+        && lists_its_options(element)
         && super::type_text::target_in_web_area(
             pid,
             Some((element as usize, None)),
             Some(window_id),
         )
+}
+
+/// Whether `element` is web content of a Chromium renderer, where a
+/// `<select>` may be.
+pub(super) fn is_chromium_web_content(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
+    is_chromium_popup_owner(pid)
+        && super::type_text::target_in_web_area(
+            pid,
+            Some((element as usize, None)),
+            Some(window_id),
+        )
+}
+
+/// Whether a web pop-up button lists its options as accessibility children,
+/// as a native `<select>` does (the option it shows while closed, its menu
+/// while open). Chromium gives an ARIA menu button (`aria-haspopup`) the
+/// same role and pop-up attributes, but no such children: its menu is drawn
+/// in the page, so pressing it opens nothing that could raise the window.
+fn lists_its_options(element: AXUIElementRef) -> bool {
+    let children = unsafe { crate::ax::bindings::copy_children(element) };
+    let roles: Vec<Option<String>> = children
+        .iter()
+        .map(|child| unsafe { copy_string_attr(*child, "AXRole") })
+        .collect();
+    for child in children {
+        unsafe { CFRelease(child as _) };
+    }
+    roles_list_options(&roles)
+}
+
+fn roles_list_options(child_roles: &[Option<String>]) -> bool {
+    child_roles
+        .iter()
+        .any(|role| matches!(role.as_deref(), Some("AXMenuItem" | "AXMenu")))
+}
+
+/// Whether `window_id` is already the front window: its app is the active
+/// one and the window is that app's topmost on-screen window. Opening a
+/// `<select>`'s menu there brings nothing forward, so it is not refused.
+pub(super) fn select_window_in_front(window_id: u32) -> bool {
+    crate::cursor::overlay::target_is_frontmost_visible_window(
+        u64::from(window_id),
+        crate::apps::frontmost_pid(),
+        &crate::windows::visible_windows(),
+    )
+}
+
+/// Whether a background press that would open a web `<select>`'s menu is
+/// refused: it is, unless the select's window is already the front window,
+/// which the menu cannot raise.
+/// `window_in_front` is read only for a web select.
+pub(super) fn select_menu_open_refused(
+    web_select: bool,
+    window_in_front: impl FnOnce() -> bool,
+) -> bool {
+    web_select && !window_in_front()
+}
+
+/// Whether a press is one that chooses the option it lands on, when it lands
+/// on an option of a pop-up button (see `choose_popup_option_item`): a
+/// single plain left press. A show-menu or a right or double press is not.
+pub(super) fn press_chooses_option(action: &str, button: &str, count: usize) -> bool {
+    action == "press" && button == "left" && count == 1
+}
+
+/// Refusal for a background press on an option of a pop-up button that it
+/// could not choose by name (it has no title or value). Pressing the item
+/// itself is not safe (see `choose_popup_option_item`), so nothing is sent.
+pub(super) fn unnamed_option_press_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    cua_driver_core::protocol::ToolResult::error(
+        "Not pressed: this is an option of a pop-up button with no text to choose it by, and \
+         pressing it in the background can open the menu and bring its window forward, so \
+         nothing was sent. Choose an option with set_value on the pop-up button and the \
+         option's text.",
+    )
+    .with_structured(serde_json::json!({
+        "code": "popup_option_without_text",
+        "effect": "refused",
+        "pid": pid,
+        "window_id": window_id,
+        "escalation": {
+            "recommended": "set_value",
+            "reason": "an option with no text cannot be chosen by name, and pressing it can open the menu",
+        },
+    }))
 }
 
 /// Refusal for a background press that would open a Chromium `<select>` menu
@@ -1208,13 +2093,23 @@ pub(super) fn chromium_select_open_refusal(
         Some(index) => format!("[{index}] AXPopUpButton \"{title}\""),
         None => format!("the AXPopUpButton \"{title}\" at that point"),
     };
+    // At a point of a window behind another one, the element is read from
+    // the window's tree, which has no drawing order: something the page draws
+    // over the dropdown is not seen there.
+    let over_it = if element_index.is_none() {
+        " If the click was meant for something drawn over the dropdown, click \
+         that element by its element_token instead."
+    } else {
+        ""
+    };
     cua_driver_core::protocol::ToolResult::error(format!(
         "Not opened: {target} is a web dropdown (<select>). In the background, opening its \
          menu brings the browser window above the user's window, so nothing was sent. Its \
          current value is \"{current}\". Choose an option in one call with \
          set_value(element_token, \"<option text>\"): it types the option's text into the \
          closed control and the menu never opens. Open the menu with \
-         delivery_mode:\"foreground\" only if the user agreed to the browser coming forward."
+         delivery_mode:\"foreground\" only if the user agreed to the browser coming \
+         forward.{over_it}"
     ))
     .with_structured(serde_json::json!({
         "code": "select_menu_would_raise_window",
@@ -1225,6 +2120,33 @@ pub(super) fn chromium_select_open_refusal(
         "escalation": {
             "recommended": "set_value",
             "reason": "a background <select> is chosen with set_value; opening its menu would raise the browser window",
+        },
+    }))
+}
+
+/// Refusal for a background pixel click into a browser page of a window
+/// behind another window of the app, where what is under the point could
+/// not be read: it may be a `<select>`, whose menu would raise the window.
+pub(super) fn chromium_point_unverified_refusal(
+    pid: i32,
+    window_id: u32,
+) -> cua_driver_core::protocol::ToolResult {
+    cua_driver_core::protocol::ToolResult::error(
+        "Not clicked: that point is in a web page of a window behind another window of the \
+         browser, and the element under it could not be read, so nothing was sent. It may \
+         be a web dropdown (<select>), whose menu would bring the browser window above the \
+         user's window. Click the element by its element_token instead, or use \
+         delivery_mode:\"foreground\" only if the user agreed to the browser coming forward."
+            .to_string(),
+    )
+    .with_structured(serde_json::json!({
+        "code": "point_unverified_in_covered_page",
+        "effect": "refused",
+        "pid": pid,
+        "window_id": window_id,
+        "escalation": {
+            "recommended": "element_token",
+            "reason": "the element under a point of a covered browser window could not be read",
         },
     }))
 }
@@ -1243,33 +2165,27 @@ const TYPEAHEAD_SETTLE: std::time::Duration = std::time::Duration::from_millis(8
 ///
 /// Returns `None` when this route does not apply or did not land on `value`;
 /// the caller then falls back to opening the menu.
+///
+/// This holds while the browser is the front app too, with the popup in one
+/// of its other windows: keys reach the popup's window through the same
+/// in-app key scope, while opening the menu would order that window above
+/// the one the user is looking at and leave the menu open after the choice.
 fn select_chromium_popup_by_typeahead(
     popup: AXUIElementRef,
-    element_index: usize,
     pid: i32,
     window_id: u32,
     value: &str,
-    element_title: &str,
+    subject: &str,
 ) -> Option<String> {
     let wanted = value.trim();
-    if wanted.is_empty()
-        || crate::apps::frontmost_pid() == Some(pid)
-        || popup_menu_is_open(popup)
-        || !super::type_text::is_chromium_embedder(pid)
-    {
+    if wanted.is_empty() || popup_menu_is_open(popup, pid) || !is_chromium_popup_owner(pid) {
         return None;
     }
     let selected = || unsafe { copy_string_attr(popup, "AXValue") }.unwrap_or_default();
     let matches = |current: &str| current.trim().to_lowercase() == wanted.to_lowercase();
-    if matches(&selected()) {
-        return Some(format!(
-            "✅ '{wanted}' is already selected in AXPopUpButton [{element_index}] \
-             \"{element_title}\"; nothing was changed."
-        ));
-    }
     // Focus moves inside the page only: no activation, no window order change.
     unsafe { crate::ax::bindings::set_bool_attr_true(popup, "AXFocused") };
-    std::thread::sleep(POPUP_POLL_INTERVAL);
+    crate::timing::sleep(POPUP_POLL_INTERVAL);
     if unsafe { copy_bool_attr(popup, "AXFocused") } != Some(true) {
         return None;
     }
@@ -1282,9 +2198,8 @@ fn select_chromium_popup_by_typeahead(
         let current = selected();
         if matches(&current) {
             return Some(format!(
-                "✅ Selected '{current}' in AXPopUpButton [{element_index}] \
-                 \"{element_title}\" by typing its label into the focused control \
-                 (the menu was not opened, so the window order did not change)."
+                "✅ Selected '{current}' in {subject} by typing its label into the focused \
+                 control (the menu was not opened, so the window order did not change)."
             ));
         }
         if std::time::Instant::now() >= deadline {
@@ -1296,7 +2211,7 @@ fn select_chromium_popup_by_typeahead(
             );
             return None;
         }
-        std::thread::sleep(POPUP_POLL_INTERVAL);
+        crate::timing::sleep(POPUP_POLL_INTERVAL);
     }
 }
 
@@ -1307,20 +2222,56 @@ fn select_popup_option(
     window_id: u32,
     value: &str,
     element_title: &str,
+    subject: &str,
 ) -> anyhow::Result<String> {
-    if let Some(detail) = select_chromium_popup_by_typeahead(
-        element,
-        element_index,
-        pid,
-        window_id,
-        value,
-        element_title,
-    ) {
+    // Pressing the item of the option a Chromium <select> already shows
+    // empties it, even in its open menu, so a value it already shows is left
+    // as it is, on every route. A menu an earlier click left open is closed
+    // without choosing anything.
+    let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
+    if already_selected(&current, value) {
+        if popup_menu_is_open(element, pid) {
+            dismiss_popup_menu(element, pid);
+        }
+        return Ok(format!(
+            "✅ '{}' is already selected in {subject}; nothing was changed.",
+            current.trim()
+        ));
+    }
+    if let Some(detail) =
+        select_chromium_popup_by_typeahead(element, pid, window_id, value, subject)
+    {
         return Ok(detail);
     }
-    let mut options = popup_options(element);
+    let mut options = popup_options(element, pid);
     let mut opened_menu = false;
     let mut press_thread = None;
+    // The menus open outside the popup before this call opened its menu, so
+    // that a refusal can close the one it opened even when it cannot tell it
+    // for the popup's.
+    let mut menus_before: Option<Vec<AXUIElementRef>> = None;
+    // The app's menu windows on screen then, as WindowServer lists them.
+    let mut menu_windows_before: Option<Vec<u32>> = None;
+    // Closes what this call opened; the suffix for its refusal says when a
+    // menu could not be seen to close.
+    let close_opened = |menus_before: &Option<Vec<AXUIElementRef>>,
+                        menu_windows_before: &Option<Vec<u32>>|
+     -> &'static str {
+        dismiss_popup_menu(element, pid);
+        match menus_before {
+            Some(before)
+                if !close_menus_opened_since(
+                    element,
+                    pid,
+                    before,
+                    menu_windows_before.as_deref(),
+                ) =>
+            {
+                MENU_MAY_STILL_BE_OPEN
+            }
+            _ => "",
+        }
+    };
 
     if matching_option(&option_pairs(&options), value).is_none() {
         // Safari/WebKit: no AX children while the popup is closed. Set the
@@ -1342,7 +2293,7 @@ fn select_popup_option(
         // the messaging timeout fires), so run it on its own thread and read
         // the items as soon as they appear: the menu, and with it the key
         // focus it holds, stays open for the shortest time.
-        let already_open = popup_menu_is_open(element);
+        let already_open = popup_menu_is_open(element, pid);
         let closed_titles = if already_open {
             Vec::new()
         } else {
@@ -1353,6 +2304,8 @@ fn select_popup_option(
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
         if !already_open {
+            menus_before = Some(open_menus(element, pid));
+            menu_windows_before = crate::windows::menu_window_ids(pid);
             let popup_address = element as usize;
             press_thread = Some(std::thread::spawn(move || unsafe {
                 let popup = popup_address as AXUIElementRef;
@@ -1368,7 +2321,7 @@ fn select_popup_option(
         let mut last_seen: Vec<(String, String)> = Vec::new();
         let mut stable_polls = 0;
         loop {
-            options = popup_options(element);
+            options = popup_options(element, pid);
             let seen = option_pairs(&options);
             if matching_option(&seen, value).is_some() {
                 break;
@@ -1390,17 +2343,20 @@ fn select_popup_option(
                 break;
             }
             release_options(&options);
-            std::thread::sleep(POPUP_POLL_INTERVAL);
+            crate::timing::sleep(POPUP_POLL_INTERVAL);
         }
         if options.is_empty() {
-            dismiss_popup_menu(element, pid);
+            let still_open = close_opened(&menus_before, &menu_windows_before);
             if let Some(press) = press_thread.take() {
                 let _ = press.join();
             }
+            if let Some(before) = menus_before.take() {
+                release_elements(&before);
+            }
             anyhow::bail!(
-                "AXPopUpButton [{element_index}] \"{element_title}\" exposed no options even \
-                 after its menu was opened, so nothing was selected. Click the popup, then \
-                 choose the option with press_key (down, return) or a pixel click on the item."
+                "{subject} exposed no options even after its menu was opened, so nothing was \
+                 selected. Click the popup, then choose the option with press_key (down, \
+                 return) or a pixel click on the item.{still_open}"
             )
         }
     }
@@ -1409,38 +2365,69 @@ fn select_popup_option(
         Some(i) => {
             let option = &options[i];
             let err = unsafe { perform_action(option.element, "AXPress") };
-            if err == kAXErrorSuccess {
-                let label = if option.title.is_empty() {
-                    &option.value
+            let label = if option.title.is_empty() {
+                &option.value
+            } else {
+                &option.title
+            };
+            // An item of a menu found outside the button is checked on the
+            // button afterwards: it must now show that option.
+            let took =
+                || !option.outside || popup_shows_option(element, &option.title, &option.value);
+            if err == kAXErrorSuccess && !took() {
+                let still_open = if opened_menu {
+                    close_opened(&menus_before, &menu_windows_before)
                 } else {
-                    &option.title
+                    ""
+                };
+                let shown = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
+                Err(anyhow::anyhow!(
+                    "{subject} shows '{}' after its '{label}' menu item was pressed, so the \
+                     selection did not take. Read the window again before retrying.{still_open}",
+                    shown.trim()
+                ))
+            } else if err == kAXErrorSuccess {
+                // Whatever the toolkit, no menu is left open: a Chromium
+                // <select> takes the press as its choice and then opens its
+                // menu again (pressing an option toggles the menu).
+                let left_open = menu_left_open(element, pid);
+                let still_open = if left_open {
+                    close_opened(&menus_before, &menu_windows_before)
+                } else {
+                    ""
                 };
                 Ok(format!(
-                    "✅ Selected '{label}' in AXPopUpButton [{element_index}] \
-                     \"{element_title}\" via AX menu item AXPress{}.",
-                    if opened_menu {
-                        " (the popup's menu was opened for the selection and closed again)"
-                    } else {
-                        ""
+                    "✅ Selected '{label}' in {subject} via AX menu item AXPress{}.{still_open}",
+                    match (opened_menu, still_open.is_empty()) {
+                        (true, true) => {
+                            " (the popup's menu was opened for the selection and closed again)"
+                        }
+                        (false, true) if left_open => " (its menu was closed again)",
+                        _ => "",
                     }
                 ))
             } else {
-                if opened_menu {
-                    dismiss_popup_menu(element, pid);
-                }
+                let still_open = if opened_menu {
+                    close_opened(&menus_before, &menu_windows_before)
+                } else {
+                    ""
+                };
                 Err(anyhow::anyhow!(
-                    "AXPress on menu item failed with error {err}"
+                    "AXPress on menu item failed with error {err}{}",
+                    after_sentence(still_open)
                 ))
             }
         }
         None => {
-            if opened_menu {
-                dismiss_popup_menu(element, pid);
-            }
+            let still_open = if opened_menu {
+                close_opened(&menus_before, &menu_windows_before)
+            } else {
+                ""
+            };
             Err(anyhow::anyhow!(
-                "No option matching '{value}' in AXPopUpButton [{element_index}] \
-                 \"{element_title}\". Available: [{}]",
-                describe_available(&options)
+                "No option matching '{value}' in {subject}. Available: [{}]{}",
+                describe_available(&options),
+                after_sentence(still_open)
             ))
         }
     };
@@ -1449,13 +2436,29 @@ fn select_popup_option(
     if let Some(press) = press_thread {
         let _ = press.join();
     }
+    if let Some(before) = menus_before {
+        release_elements(&before);
+    }
     release_options(&options);
     result
 }
 
 #[cfg(test)]
 mod popup_option_tests {
-    use super::matching_option;
+    use super::{
+        already_selected, lingering_menu, matching_option, menu_is_the_buttons, opened_since,
+        LingeringMenu, MenuItemFacts,
+    };
+
+    /// A menu element that outlasts `AXCancel` gets an Escape only while a
+    /// menu window opened since is really on screen; otherwise the Escape
+    /// would land in the app's key window.
+    #[test]
+    fn escape_goes_only_to_a_menu_window_on_screen() {
+        assert_eq!(lingering_menu(Some(1)), LingeringMenu::Open);
+        assert_eq!(lingering_menu(Some(0)), LingeringMenu::Closed);
+        assert_eq!(lingering_menu(None), LingeringMenu::Unknown);
+    }
 
     fn pairs(titles: &[&str]) -> Vec<(String, String)> {
         titles
@@ -1476,6 +2479,100 @@ mod popup_option_tests {
     fn matches_value_when_title_differs() {
         let options = vec![("Duplicate of".to_owned(), "dup".to_owned())];
         assert_eq!(matching_option(&options, "DUP"), Some(0));
+    }
+
+    #[test]
+    fn a_popup_already_showing_the_value_is_left_alone() {
+        assert!(already_selected("Business", "business"));
+        assert!(already_selected(" Team ", "Team"));
+        assert!(!already_selected("Team", "Business"));
+        assert!(!already_selected("", "Business"));
+        assert!(!already_selected("", " "));
+    }
+
+    fn months(selected: usize, top: f64) -> Vec<MenuItemFacts> {
+        ["January", "February", "March", "April", "May", "June"]
+            .iter()
+            .enumerate()
+            .map(|(index, title)| MenuItemFacts {
+                title: (*title).to_owned(),
+                value: String::new(),
+                selected: Some(index == selected),
+                marked: false,
+                frame: Some([-447.0, top + 22.0 * index as f64, 86.0, 22.0]),
+            })
+            .collect()
+    }
+
+    /// Two stacked WebKit selects with the same options, as read with the
+    /// first one's menu open: the menu (January chosen) lies over both.
+    const FROM: [f64; 4] = [-432.0, 1125.0, 80.0, 20.0];
+    const TO: [f64; 4] = [-432.0, 1162.0, 80.0, 20.0];
+
+    #[test]
+    fn an_open_menu_is_the_buttons_whose_option_it_lays_over_it() {
+        assert!(menu_is_the_buttons(FROM, "January", &months(0, 1122.0)));
+        // Opened near the top of a display, laid over it all the same.
+        assert!(menu_is_the_buttons(
+            [-432.0, -300.0, 80.0, 20.0],
+            "March",
+            &months(2, -346.0)
+        ));
+    }
+
+    #[test]
+    fn another_selects_open_menu_over_the_button_is_not_its_menu() {
+        let from_menu = months(0, 1122.0);
+        // The neighbour shows another month, or the same one.
+        assert!(!menu_is_the_buttons(TO, "February", &from_menu));
+        assert!(!menu_is_the_buttons(TO, "January", &from_menu));
+        // Even the item lying right over the neighbour, naming its value.
+        assert!(!menu_is_the_buttons(TO, "March", &from_menu));
+        // A menu with no selected item (a context menu) is no button's.
+        let mut context = months(0, 1122.0);
+        context[0].selected = Some(false);
+        assert!(!menu_is_the_buttons(FROM, "January", &context));
+        // Nor is one whose selected item is not what the button shows.
+        assert!(!menu_is_the_buttons(FROM, "February", &from_menu));
+    }
+
+    /// The first select's menu with January marked, as it opened, and the
+    /// highlight (`AXSelected`) since moved down onto March, which lies over
+    /// the second select.
+    fn from_menu_highlighting_march() -> Vec<MenuItemFacts> {
+        let mut menu = months(2, 1122.0);
+        menu[0].marked = true;
+        menu
+    }
+
+    #[test]
+    fn a_moved_highlight_does_not_hand_the_menu_to_another_select() {
+        let menu = from_menu_highlighting_march();
+        // Without the mark, the highlight alone would make it the second
+        // select's menu: March is selected, shown there, and over it.
+        let unmarked: Vec<MenuItemFacts> = months(2, 1122.0);
+        assert!(menu_is_the_buttons(TO, "March", &unmarked));
+        // The marked option decides: it is the first select's menu still.
+        assert!(!menu_is_the_buttons(TO, "March", &menu));
+        assert!(menu_is_the_buttons(FROM, "January", &menu));
+    }
+
+    #[test]
+    fn a_menu_marking_several_items_is_no_buttons() {
+        let mut menu = months(0, 1122.0);
+        menu[0].marked = true;
+        menu[3].marked = true;
+        assert!(!menu_is_the_buttons(FROM, "January", &menu));
+    }
+
+    #[test]
+    fn menus_opened_since_are_the_new_ones() {
+        assert_eq!(
+            opened_since(&[1, 2], &[2, 3, 1, 4], |a, b| a == b),
+            vec![3, 4]
+        );
+        assert!(opened_since(&[1, 2], &[2, 1], |a, b| a == b).is_empty());
+        assert_eq!(opened_since(&[], &[5], |a: i32, b| a == b), vec![5]);
     }
 }
 
@@ -1539,7 +2636,7 @@ fn set_select_via_js(
                     let _ = child.kill();
                     anyhow::bail!("osascript timed out after 10 seconds");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                crate::timing::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => anyhow::bail!("osascript wait error: {e}"),
         }
@@ -1601,11 +2698,232 @@ fn hex_digit(n: u8) -> char {
 mod tests {
     use super::{
         apply_surface_trust, apply_verification_label, calc_cell_record, classify_write,
-        file_name_needs_rename, is_file_name_cell, is_get_info_name_field, not_applied_result,
-        write_not_applied, FieldSettle, SetValueOutcome, FIELD_QUIET, GET_INFO_RENAME_ROUTE,
+        confirms_combo_box, file_name_needs_rename, is_file_name_cell, is_get_info_name_field,
+        left_empty, moved, not_a_finite_number, not_applied_result, outside_range,
+        popup_option_subject, press_chooses_option, refusal_result, roles_list_options,
+        select_menu_open_refused, takes_text, unnamed_option_press_refusal, write_not_applied,
+        FieldSettle, Refusal, SetValueOutcome, FIELD_QUIET, GET_INFO_RENAME_ROUTE,
         LIST_RENAME_ROUTE,
     };
     use std::time::Duration;
+
+    #[test]
+    fn a_select_whose_window_is_already_in_front_opens_its_menu() {
+        // Nothing to raise: the press goes through.
+        assert!(!select_menu_open_refused(true, || true));
+        // Behind the person's window, it is refused before anything is sent.
+        assert!(select_menu_open_refused(true, || false));
+        // Anything but a web select is not refused, and the window list is
+        // not read for it.
+        assert!(!select_menu_open_refused(false, || {
+            panic!("the window list is read only for a web select")
+        }));
+    }
+
+    #[test]
+    fn a_plain_press_on_an_option_chooses_it() {
+        assert!(press_chooses_option("press", "left", 1));
+        // A show-menu (a right press maps to one), a double press or another
+        // button presses the item as before.
+        assert!(!press_chooses_option("show_menu", "left", 1));
+        assert!(!press_chooses_option("press", "right", 1));
+        assert!(!press_chooses_option("press", "left", 2));
+    }
+
+    #[test]
+    fn an_option_with_no_text_is_refused_not_pressed() {
+        let refusal = unnamed_option_press_refusal(7, 9);
+        assert_eq!(refusal.is_error, Some(true));
+        let structured = refusal.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "popup_option_without_text");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["escalation"]["recommended"], "set_value");
+    }
+
+    #[test]
+    fn only_a_pop_up_that_lists_its_options_is_a_native_select() {
+        let roles = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|name| Some((*name).to_owned())).collect()
+        };
+        // A closed <select> lists the option it shows; an open one, its menu.
+        assert!(roles_list_options(&roles(&["AXMenuItem"])));
+        assert!(roles_list_options(&roles(&["AXMenu"])));
+        // An ARIA menu button (its menu drawn in the page) lists none.
+        assert!(!roles_list_options(&roles(&[])));
+        assert!(!roles_list_options(&roles(&["AXStaticText", "AXImage"])));
+        assert!(!roles_list_options(&[None]));
+    }
+
+    #[test]
+    fn a_number_that_is_not_finite_is_no_reading() {
+        for value in ["NaN", "nan", " inf", "-inf", "infinity"] {
+            assert!(not_a_finite_number(value), "{value}");
+        }
+        for value in ["0", "0.5", "100", "-3", "", "50 %", "Off"] {
+            assert!(!not_a_finite_number(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_number_control_left_empty_by_a_value_refused_it() {
+        // Chrome's number field (AXIncrementor) empties on text it cannot read.
+        assert!(left_empty("AXIncrementor", "abc", Some("")));
+        assert!(left_empty("AXSlider", "12", Some(" ")));
+        // Clearing it on purpose, a value it shows, or a value it hides.
+        assert!(!left_empty("AXIncrementor", "", Some("")));
+        assert!(!left_empty("AXIncrementor", "42", Some("42")));
+        assert!(!left_empty("AXIncrementor", "42", None));
+        // A text field may read empty whatever it was given.
+        assert!(!left_empty("AXTextField", "abc", Some("")));
+    }
+
+    #[test]
+    fn a_refused_value_says_what_the_control_holds_now() {
+        let restored = refusal_result(9, Refusal::Rejected { restored: true });
+        assert_eq!(restored.is_error, Some(true));
+        let text = format!("{restored:?}");
+        assert!(text.contains("previous value was put back"), "{text}");
+        assert!(text.contains("\"write_not_applied\""), "{text}");
+        assert!(text.contains("\"not_applied\""), "{text}");
+        // write_not_applied means nothing changed: an emptied field says so
+        // with its own code.
+        let cleared = format!(
+            "{:?}",
+            refusal_result(9, Refusal::Rejected { restored: false })
+        );
+        assert!(cleared.contains("It is now empty"), "{cleared}");
+        assert!(cleared.contains("\"write_cleared\""), "{cleared}");
+        let range = format!(
+            "{:?}",
+            refusal_result(
+                4,
+                Refusal::OutOfRange {
+                    min: 0.0,
+                    max: 100.0
+                }
+            )
+        );
+        assert!(
+            range.contains("the value is outside the range of element [4] (0 to 100)"),
+            "{range}"
+        );
+        assert!(!range.contains("150"), "{range}");
+        assert!(range.contains("\"write_not_applied\""), "{range}");
+        let short = format!(
+            "{:?}",
+            refusal_result(4, Refusal::SteppedShort { now: "17".into() })
+        );
+        assert!(short.contains("It now reads 17"), "{short}");
+        assert!(short.contains("\"value_not_reached\""), "{short}");
+        assert!(short.contains("\"partial\""), "{short}");
+    }
+
+    #[test]
+    fn stepping_is_refused_outside_a_real_range_and_knows_when_it_moved() {
+        assert_eq!(
+            outside_range(150.0, Some(0.0), Some(100.0)),
+            Some((0.0, 100.0))
+        );
+        assert_eq!(
+            outside_range(-1.0, Some(0.0), Some(100.0)),
+            Some((0.0, 100.0))
+        );
+        assert_eq!(outside_range(100.0, Some(0.0), Some(100.0)), None);
+        // Chrome's number field without limits reports 0 to 0.
+        assert_eq!(outside_range(150.0, Some(0.0), Some(0.0)), None);
+        assert_eq!(outside_range(150.0, None, Some(100.0)), None);
+        assert!(moved(Some("10"), "17"));
+        assert!(!moved(Some("10"), "10.0"));
+        assert!(!moved(None, "17"));
+    }
+
+    #[test]
+    fn a_web_number_field_reads_back_its_number() {
+        // Chrome reads a number field's value back as a CFNumber: "42" for
+        // "42", 100 for "1e2".
+        assert_eq!(
+            classify_write(Some("5"), Some("42"), "42", true),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            classify_write(Some("5"), Some("100"), "1e2", true),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            classify_write(Some("5"), Some(""), "42", true),
+            (Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn text_fields_take_numeric_looking_values_as_text() {
+        for role in [
+            "AXTextField",
+            "AXTextArea",
+            "AXComboBox",
+            "AXSearchField",
+            "AXSecureTextField",
+        ] {
+            assert!(takes_text(role), "{role}");
+        }
+        for role in ["AXSlider", "AXIncrementor", "AXStepper", "AXValueIndicator"] {
+            assert!(!takes_text(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_choice_through_an_option_names_its_pop_up_by_title_or_description() {
+        assert_eq!(
+            popup_option_subject("Microphone", None, 83),
+            "the AXPopUpButton \"Microphone\" of menu item [83]"
+        );
+        // An AppKit pop-up labelled only for accessibility has no title.
+        assert_eq!(
+            popup_option_subject("", Some("Size"), 4),
+            "the AXPopUpButton \"Size\" of menu item [4]"
+        );
+        assert_eq!(
+            popup_option_subject(" ", Some(" "), 4),
+            "the AXPopUpButton of menu item [4]"
+        );
+    }
+
+    #[test]
+    fn a_native_combo_box_is_confirmed_once_it_shows_a_new_value() {
+        assert!(confirms_combo_box(
+            "AXComboBox",
+            false,
+            Some(true),
+            Some(true)
+        ));
+        // Web content, an unchanged or unconfirmed value, or another role:
+        // nothing more is sent.
+        assert!(!confirms_combo_box(
+            "AXComboBox",
+            true,
+            Some(true),
+            Some(true)
+        ));
+        assert!(!confirms_combo_box(
+            "AXComboBox",
+            false,
+            Some(true),
+            Some(false)
+        ));
+        assert!(!confirms_combo_box(
+            "AXComboBox",
+            false,
+            Some(false),
+            Some(true)
+        ));
+        assert!(!confirms_combo_box("AXComboBox", false, None, None));
+        assert!(!confirms_combo_box(
+            "AXTextField",
+            false,
+            Some(true),
+            Some(true)
+        ));
+    }
 
     #[test]
     fn a_listed_file_name_is_a_file_name_cell() {
@@ -1892,6 +3210,7 @@ mod tests {
             changed: Some(true),
             not_applied: false,
             document_edited: None,
+            refusal: None,
         };
         apply_surface_trust(&mut outcome, true);
         assert_eq!(outcome.verified, Some(false));
@@ -1908,6 +3227,7 @@ mod tests {
             changed: Some(true),
             not_applied: false,
             document_edited: None,
+            refusal: None,
         };
         apply_surface_trust(&mut outcome, false);
         assert_eq!(outcome.verified, Some(true));
@@ -1924,6 +3244,7 @@ mod tests {
             changed: Some(false),
             not_applied: false,
             document_edited: None,
+            refusal: None,
         };
         apply_verification_label(&mut outcome);
         assert_eq!(

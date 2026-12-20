@@ -20,6 +20,7 @@
 //! - 2-space indent per depth level
 
 pub mod actions;
+pub mod activity;
 pub(crate) mod batch;
 pub mod bindings;
 pub mod enablement;
@@ -30,6 +31,7 @@ pub mod reveal_scroll;
 pub mod snapshot;
 pub mod tree;
 pub(crate) mod web_effect;
+pub mod window_hit;
 pub mod window_scope;
 
 pub use snapshot::Snapshots;

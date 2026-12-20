@@ -12,6 +12,7 @@
 //! - `SurfaceFit` — keeps each platform's overlay surface fitted to the live
 //!   display geometry, so screen-coordinate cursors stay on the pointer
 
+pub mod avatar;
 pub mod badge_glyphs;
 pub mod badge_mode;
 pub mod capture_exclusion;
@@ -412,6 +413,11 @@ pub enum OverlayCommand {
     },
     /// Set the sanitized public label shown beneath this cursor.
     SetSessionLabel(String),
+    /// Friendly display metadata; never changes the cursor's private key.
+    SetSessionIdentity {
+        label: String,
+        avatar_png: Option<String>,
+    },
     /// Show or hide the session label text in this cursor's badge. The
     /// label, the cursor and the delivery/target chips are unaffected.
     SetSessionLabelVisible(bool),

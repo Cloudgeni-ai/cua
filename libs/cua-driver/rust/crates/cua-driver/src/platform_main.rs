@@ -175,6 +175,12 @@ impl PlatformMainHooks for Platform {
     const STARTUP_AUTHORIZATION_EXIT: i32 = 1;
 
     fn early_exit() -> Option<i32> {
+        // Apps the Driver launches inherit its environment. A host may start
+        // the Driver with a cleared one, so first add the account's default
+        // variables (USERPROFILE, PROGRAMFILES, ...) it lacks, while this is
+        // still the only thread.
+        #[cfg(target_os = "windows")]
+        platform_windows::user_environment::complete_process_environment();
         // An elevated Driver runs shell launches through this executable with
         // a standard-user token (#3607).
         #[cfg(target_os = "windows")]

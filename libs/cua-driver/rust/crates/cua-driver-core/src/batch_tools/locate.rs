@@ -25,12 +25,14 @@ use crate::{
 
 /// Keys a step may add to an action's arguments to name its target. They are
 /// removed before the action tool runs.
-pub(crate) const SELECTOR_KEYS: &[&str] = &["role", "name", "label", "nth", "app", "window"];
+pub(crate) const SELECTOR_KEYS: &[&str] =
+    &["role", "name", "label", "exact", "nth", "app", "window"];
 /// Keys a `wait_for` / `expect` check accepts.
 pub(crate) const CHECK_KEYS: &[&str] = &[
     "role",
     "name",
     "label",
+    "exact",
     "text",
     "nth",
     "app",
@@ -109,6 +111,9 @@ impl WindowSpec {
 pub(crate) struct ElementSpec {
     pub role: Option<String>,
     pub name: Option<String>,
+    /// The name must be the element's whole label (case-insensitive), not
+    /// the start of a word in it: "Delete" never matches "Delete all".
+    pub exact: bool,
     /// Any row of the tree containing this text, display-only rows included.
     pub text: Option<String>,
     pub nth: Option<usize>,
@@ -131,6 +136,9 @@ impl ElementSpec {
         }
         if let Some(name) = &self.name {
             out.push_str(&format!(" \"{name}\""));
+            if self.exact {
+                out.push_str(" (exact)");
+            }
         }
         if let Some(text) = &self.text {
             out.push_str(&format!(" with text \"{text}\""));
@@ -289,6 +297,7 @@ fn element_spec(object: &Map<String, Value>) -> Result<ElementSpec, String> {
     Ok(ElementSpec {
         role: opt_string(object, "role")?,
         name,
+        exact: opt_bool(object, "exact")?.unwrap_or(false),
         text: opt_string(object, "text")?,
         nth,
         action: None,
@@ -375,10 +384,18 @@ impl Window {
 }
 
 /// One accessibility read of a window.
+#[derive(Clone, Debug)]
 pub(crate) struct Read {
     pub window: Window,
     pub elements: Vec<Value>,
     pub markdown: String,
+    /// The read stopped before the whole tree (its node or time budget ran
+    /// out): an element of the role named may lie past the cut, so no other
+    /// role stands in for it.
+    pub truncated: bool,
+    /// The read walked the items inside the menu bar's menus, not only its
+    /// top-level titles (see [`reads_menu_bar`]).
+    pub menus: bool,
 }
 
 /// An element found by description.
@@ -386,6 +403,15 @@ pub(crate) struct Read {
 pub(crate) struct Found {
     pub window: Window,
     pub element: Value,
+    /// Set when no element had the role asked for and the one element of a
+    /// role pressed alike, by that exact name, was used instead: says so,
+    /// so the caller names it right next time.
+    pub role_note: Option<String>,
+    /// For a stand-in: a digest of the read, so a poll takes it only once
+    /// the window has stopped changing (see [`Settle`]), and the miss the
+    /// lookup would have reported without it, for a window that never did.
+    pub digest: u64,
+    pub fallback: Option<Miss>,
 }
 
 impl Found {
@@ -396,6 +422,17 @@ impl Found {
     pub fn describe(&self) -> String {
         describe_element(&self.element)
     }
+
+    /// When an element of another role stood in for the role named: its own
+    /// role and label, so a caller can say what was used without parsing
+    /// the note.
+    pub fn stand_in(&self) -> Option<Value> {
+        self.role_note.as_ref()?;
+        Some(json!({
+            "role": self.element.get("role").and_then(Value::as_str).unwrap_or_default(),
+            "name": label_of(&self.element),
+        }))
+    }
 }
 
 /// Why a lookup or check did not succeed.
@@ -405,6 +442,14 @@ pub(crate) struct Miss {
     pub code: &'static str,
     pub message: String,
     pub window: Option<Window>,
+    /// For an `ambiguous`: a digest of the read, so a poll fails it only once
+    /// the window has stopped changing. A list still filtering may narrow to
+    /// one, and the role named may yet appear.
+    pub settle_digest: Option<u64>,
+    /// The name is on several elements of a role pressed alike and on none
+    /// of the role named, so the role named may be in another window. A tie
+    /// of the role named is that window's answer.
+    pub other_roles: bool,
 }
 
 impl Miss {
@@ -413,6 +458,8 @@ impl Miss {
             code,
             message: message.into(),
             window: None,
+            settle_digest: None,
+            other_roles: false,
         }
     }
 
@@ -420,14 +467,17 @@ impl Miss {
     /// read, or an ambiguous match, will not fix itself, and retrying a
     /// refused read would only repeat the refusal.
     fn worth_waiting(&self) -> bool {
-        matches!(
-            self.code,
-            "not_found"
-                | "app_not_found"
-                | "window_not_found"
-                | "still_present"
-                | "unexpected_state"
-        )
+        // Several elements of a role pressed alike: the role named may yet
+        // appear, until the window settles.
+        (self.code == "ambiguous" && self.settle_digest.is_some())
+            || matches!(
+                self.code,
+                "not_found"
+                    | "app_not_found"
+                    | "window_not_found"
+                    | "still_present"
+                    | "unexpected_state"
+            )
     }
 
     fn in_window(mut self, window: &Window) -> Self {
@@ -442,6 +492,47 @@ pub(crate) struct Checked {
     pub window: Option<Window>,
     pub observed: Option<String>,
     pub waited: Duration,
+    /// As [`Found::role_note`]: the check held on an element of a role
+    /// pressed alike, not the role named.
+    pub role_note: Option<String>,
+    /// As [`Found::digest`] and [`Found::fallback`].
+    pub digest: u64,
+    pub fallback: Option<Miss>,
+    /// The read a presence check held on, so the step's lookup of the same
+    /// element can pick it from that read instead of reading again.
+    pub read: Option<Read>,
+}
+
+/// How long a window must read the same, showing the name asked for only on
+/// elements of a role pressed alike, before a lookup uses the one such
+/// element (or fails naming several). A page that is still loading (or a
+/// dialog an earlier step opened) keeps changing, and may yet show the role
+/// named.
+const OTHER_ROLE_SETTLE: Duration = Duration::from_millis(1_500);
+
+/// Tracks consecutive polls that show the name only on a role pressed alike,
+/// in a window whose read stays the same.
+#[derive(Default)]
+struct Settle {
+    since: Option<(Instant, u64)>,
+}
+
+impl Settle {
+    /// `digest` is the read's, for a poll that showed the name only on a role
+    /// pressed alike, or None for any other result.
+    fn settled(&mut self, digest: Option<u64>) -> bool {
+        let Some(digest) = digest else {
+            self.since = None;
+            return false;
+        };
+        match self.since {
+            Some((at, seen)) if seen == digest => at.elapsed() >= OTHER_ROLE_SETTLE,
+            _ => {
+                self.since = Some((Instant::now(), digest));
+                false
+            }
+        }
+    }
 }
 
 /// Window and element lookup through the registry.
@@ -690,7 +781,11 @@ impl<'a> Locator<'a> {
 
     /// One fresh accessibility read. It refreshes the window's element
     /// tokens, so the tokens it returns are the ones to act with.
-    pub async fn read(&self, window: &Window) -> Result<Read, Miss> {
+    ///
+    /// With `menus` false the menu bar shows only its top-level titles: on
+    /// macOS walking every menu of an app's menu bar is most of a read's
+    /// time, and a lookup of anything but a menu item never needs them.
+    pub async fn read(&self, window: &Window, menus: bool) -> Result<Read, Miss> {
         if let Some(max_elements) = self.baseline_max_elements {
             let first = self
                 .baselined
@@ -712,18 +807,21 @@ impl<'a> Locator<'a> {
                     .await;
             }
         }
-        let state = self
-            .call(
-                "get_window_state",
-                json!({
-                    "pid": window.pid,
-                    "window_id": window.window_id,
-                    "full_output": true,
-                    "include_screenshot": false,
-                }),
-            )
-            .await
-            .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
+        let call = self.call(
+            "get_window_state",
+            json!({
+                "pid": window.pid,
+                "window_id": window.window_id,
+                "full_output": true,
+                "include_screenshot": false,
+            }),
+        );
+        let state = if menus {
+            call.await
+        } else {
+            crate::window_state_view::with_menu_bar_collapsed(call).await
+        }
+        .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
         let elements = state
             .get("elements")
             .and_then(Value::as_array)
@@ -738,6 +836,8 @@ impl<'a> Locator<'a> {
             window: window.clone(),
             elements,
             markdown,
+            truncated: state.get("truncated").and_then(Value::as_bool) == Some(true),
+            menus,
         })
     }
 
@@ -748,21 +848,49 @@ impl<'a> Locator<'a> {
         element: &ElementSpec,
         timeout: Duration,
     ) -> Result<Found, Miss> {
+        self.find_settled(window, element, timeout, false).await
+    }
+
+    /// As [`Locator::find`]. A stand-in of another role is used once the
+    /// window has settled, or at once when `settled` (a check just held on
+    /// it after the window settled). A window that never settles fails as
+    /// it would without the stand-in.
+    pub async fn find_settled(
+        &self,
+        window: &WindowSpec,
+        element: &ElementSpec,
+        timeout: Duration,
+        settled: bool,
+    ) -> Result<Found, Miss> {
         let started = Instant::now();
         let deadline = (started + timeout).min(self.deadline);
+        let mut settle = Settle::default();
+        let waited = |mut miss: Miss| {
+            let waited = started.elapsed().as_millis();
+            if waited > 0 {
+                miss.message = format!("{} (waited {waited} ms)", miss.message);
+            }
+            miss
+        };
         loop {
             let attempt = self.find_once(window, element).await;
             match attempt {
-                Ok(found) => return Ok(found),
+                Ok(found) if found.role_note.is_none() => return Ok(found),
+                Ok(found) => {
+                    if settled || settle.settled(Some(found.digest)) {
+                        return Ok(found);
+                    }
+                    if Instant::now() + POLL_INTERVAL > deadline {
+                        return Err(waited(found.fallback.expect("a stand-in keeps its miss")));
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
                 Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
-                        let waited = started.elapsed().as_millis();
-                        let mut miss = miss;
-                        if waited > 0 {
-                            miss.message = format!("{} (waited {waited} ms)", miss.message);
-                        }
-                        return Err(miss);
+                    if settle.settled(miss.settle_digest)
+                        || Instant::now() + POLL_INTERVAL > deadline
+                    {
+                        return Err(waited(miss));
                     }
                     tokio::time::sleep(POLL_INTERVAL).await;
                 }
@@ -776,12 +904,27 @@ impl<'a> Locator<'a> {
     async fn find_once(&self, spec: &WindowSpec, element: &ElementSpec) -> Result<Found, Miss> {
         let windows = self.search_windows(spec).await?;
         let mut best_miss: Option<(usize, Miss)> = None;
+        // Another role pressed alike only stands in when no window shows
+        // the role named.
+        let mut stand_in: Option<Found> = None;
         for window in &windows {
-            let read = self.read(window).await?;
+            let read = self.read(window, reads_menu_bar(element)).await?;
             match pick(&read, element) {
-                Ok(found) => return Ok(found),
+                Ok(found) if found.role_note.is_none() => return Ok(found),
+                Ok(found) => {
+                    stand_in.get_or_insert(found);
+                }
                 Err(miss) if miss.code == "ambiguous" || miss.code == "not_addressable" => {
-                    return Err(miss.in_window(window))
+                    // Several of a role pressed alike: the role named may be
+                    // in another window.
+                    if miss.other_roles {
+                        let size = read.elements.len();
+                        if best_miss.as_ref().is_none_or(|(best, _)| size > *best) {
+                            best_miss = Some((size, miss.in_window(window)));
+                        }
+                        continue;
+                    }
+                    return Err(miss.in_window(window));
                 }
                 Err(miss) => {
                     let size = read.elements.len();
@@ -791,7 +934,15 @@ impl<'a> Locator<'a> {
                 }
             }
         }
-        let (_, mut miss) = best_miss.expect("search_windows is never empty");
+        if let Some(found) = stand_in {
+            return Ok(found);
+        }
+        let (size, mut miss) = best_miss.expect("search_windows is never empty");
+        if size == 0 {
+            if let Some(closed) = self.closed_window(spec, &windows[0]).await {
+                return Err(closed);
+            }
+        }
         if windows.len() > 1 {
             miss.message = format!(
                 "{} (searched {} windows of the app)",
@@ -800,6 +951,28 @@ impl<'a> Locator<'a> {
             );
         }
         Err(miss)
+    }
+
+    /// For a window named exactly by pid and window id that read no
+    /// elements: a miss when it is closed or off screen, since no element
+    /// will appear in it however long a step waits. A window that is still
+    /// shown may just be loading, and is waited for.
+    async fn closed_window(&self, spec: &WindowSpec, window: &Window) -> Option<Miss> {
+        spec.exact()?;
+        match self.listed_windows(spec).await {
+            Ok(windows) if windows.first().is_some_and(|listed| listed.on_screen) => None,
+            Err(miss) if miss.code != "window_not_found" => None,
+            Ok(_) | Err(_) => Some(
+                Miss::new(
+                    "window_not_on_screen",
+                    format!(
+                        "window {} is closed or not on screen, so nothing in it can be found",
+                        window.window_id
+                    ),
+                )
+                .in_window(window),
+            ),
+        }
     }
 
     /// One pass of a check over the windows it names. A presence check
@@ -819,13 +992,20 @@ impl<'a> Locator<'a> {
                     window: None,
                     observed: Some(format!("{} is closed", spec.describe())),
                     waited: started.elapsed(),
+                    role_note: None,
+                    digest: 0,
+                    fallback: None,
+                    read: None,
                 })
             }
             Err(miss) => return Err(miss),
         };
         let mut best_miss: Option<(usize, Miss)> = None;
+        // A hold on another role pressed alike only counts when no window
+        // shows the role named.
+        let mut stand_in: Option<Checked> = None;
         for window in &windows {
-            let read = match self.read(window).await {
+            let read = match self.read(window, reads_menu_bar(&check.element)).await {
                 Ok(read) => read,
                 // A window that closed between the lookup and the read has
                 // no elements left.
@@ -833,12 +1013,25 @@ impl<'a> Locator<'a> {
                 Err(miss) => return Err(miss),
             };
             match evaluate(check, &read) {
-                Ok(observed) if !check.gone => {
-                    return Ok(Checked {
+                Ok((observed, role_note)) if !check.gone => {
+                    let checked = Checked {
                         window: Some(window.clone()),
                         observed,
                         waited: started.elapsed(),
-                    })
+                        fallback: role_note
+                            .as_ref()
+                            .and_then(|_| evaluate_as_named(check, &read).err()),
+                        role_note,
+                        digest: digest(&read),
+                        read: None,
+                    };
+                    if checked.role_note.is_none() {
+                        return Ok(Checked {
+                            read: Some(read),
+                            ..checked
+                        });
+                    }
+                    stand_in.get_or_insert(checked);
                 }
                 Ok(_) => {}
                 Err(miss) if check.gone => return Err(miss),
@@ -850,13 +1043,25 @@ impl<'a> Locator<'a> {
                 }
             }
         }
+        if let Some(checked) = stand_in {
+            return Ok(checked);
+        }
         match best_miss {
             None => Ok(Checked {
                 window: windows.first().cloned(),
                 observed: None,
                 waited: started.elapsed(),
+                role_note: None,
+                digest: 0,
+                fallback: None,
+                read: None,
             }),
-            Some((_, mut miss)) => {
+            Some((size, mut miss)) => {
+                if size == 0 {
+                    if let Some(closed) = self.closed_window(spec, &windows[0]).await {
+                        return Err(closed);
+                    }
+                }
                 if windows.len() > 1 {
                     miss.message = format!(
                         "{} (searched {} windows of the app)",
@@ -878,20 +1083,36 @@ impl<'a> Locator<'a> {
         };
         let started = Instant::now();
         let deadline = (started + check.timeout).min(self.deadline);
+        let mut settle = Settle::default();
+        let checked_for = |mut miss: Miss| {
+            miss.message = format!(
+                "{} (checked for {} ms)",
+                miss.message,
+                started.elapsed().as_millis()
+            );
+            miss
+        };
         loop {
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
-                Ok(checked) => return Ok(checked),
+                Ok(checked) if checked.role_note.is_none() => return Ok(checked),
+                Ok(checked) => {
+                    if settle.settled(Some(checked.digest)) {
+                        return Ok(checked);
+                    }
+                    if Instant::now() + POLL_INTERVAL > deadline {
+                        return Err(checked_for(
+                            checked.fallback.expect("a stand-in keeps its miss"),
+                        ));
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
                 Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
-                        let mut miss = miss;
-                        miss.message = format!(
-                            "{} (checked for {} ms)",
-                            miss.message,
-                            started.elapsed().as_millis()
-                        );
-                        return Err(miss);
+                    if settle.settled(miss.settle_digest)
+                        || Instant::now() + POLL_INTERVAL > deadline
+                    {
+                        return Err(checked_for(miss));
                     }
                     tokio::time::sleep(POLL_INTERVAL).await;
                 }
@@ -926,7 +1147,7 @@ pub(crate) fn matches<'r>(read: &'r Read, spec: &ElementSpec) -> Vec<&'r Value> 
                 .copied()
                 .filter(|element| label_of(element).is_some_and(|label| fold(label) == needle))
                 .collect();
-            if exact.is_empty() {
+            if exact.is_empty() && !spec.exact {
                 by_role
                     .into_iter()
                     .filter(|element| {
@@ -943,11 +1164,9 @@ pub(crate) fn matches<'r>(read: &'r Read, spec: &ElementSpec) -> Vec<&'r Value> 
         .copied()
         .filter(|element| has_area(element))
         .collect();
-    if visible.is_empty() {
-        named
-    } else {
-        visible
-    }
+    // Copies are left out here, so `nth` and every candidate list count the
+    // same elements.
+    distinct(if visible.is_empty() { named } else { visible })
 }
 
 /// Lowercase role without the platform prefix: "AXTextField" -> "textfield".
@@ -1042,7 +1261,50 @@ fn spreadsheet_cell_hint(spec: &ElementSpec) -> String {
 }
 
 fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {
+    pick_with(read, spec, true)
+}
+
+/// Whether a lookup of `spec` needs the items inside the menu bar's menus.
+/// Only a menu item can be one; an element named without a role might be.
+pub(crate) fn reads_menu_bar(spec: &ElementSpec) -> bool {
+    match &spec.role {
+        None => true,
+        Some(role) => matches!(
+            role_family(role).as_str(),
+            "menuitem" | "menubaritem" | "menu" | "menubar"
+        ),
+    }
+}
+
+/// The element a step names, picked from the read its `wait_for` just held
+/// on, when both address the same exact window and that read walked the
+/// menus the lookup would. None means the step looks it up as usual.
+///
+/// The read is current: the check returned the moment it held, and the
+/// tokens it carries are the window's latest.
+pub(crate) fn pick_from_check(
+    checked: &Checked,
+    window: &WindowSpec,
+    element: &ElementSpec,
+) -> Option<Found> {
+    if checked.role_note.is_some() {
+        return None;
+    }
+    let read = checked.read.as_ref()?;
+    if window.exact()? != (read.window.pid, read.window.window_id)
+        || read.menus != reads_menu_bar(element)
+    {
+        return None;
+    }
+    pick(read, element)
+        .ok()
+        .filter(|found| found.role_note.is_none())
+}
+
+/// As [`pick`]; with `stand_in` false, no element of another role stands in.
+fn pick_with(read: &Read, spec: &ElementSpec, stand_in: bool) -> Result<Found, Miss> {
     let found = narrow(matches(read, spec), spec);
+    let mut role_note = None;
     let chosen = match (found.len(), spec.nth) {
         (0, _) => {
             // The tree may show the element as a row without an index: it
@@ -1066,16 +1328,27 @@ fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {
                     ),
                 ));
             }
-            return Err(Miss::new(
-                "not_found",
-                format!(
-                    "no {} in {}{}{}",
-                    spec.describe(),
-                    read.window.describe(),
-                    near_misses(read, spec),
-                    spreadsheet_cell_hint(spec)
-                ),
-            ));
+            match other_roles(read, spec).filter(|_| stand_in) {
+                Some(alike) if alike.len() == 1 => {
+                    role_note = Some(role_note_for(spec, alike[0]));
+                    alike[0]
+                }
+                Some(alike) => {
+                    return Err(several_alike(read, spec, &alike));
+                }
+                None => {
+                    return Err(Miss::new(
+                        "not_found",
+                        format!(
+                            "no {} in {}{}{}",
+                            spec.describe(),
+                            read.window.describe(),
+                            near_misses(read, spec),
+                            spreadsheet_cell_hint(spec)
+                        ),
+                    ));
+                }
+            }
         }
         (count, Some(nth)) if nth >= count => {
             return Err(Miss::new(
@@ -1096,7 +1369,9 @@ fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {
                 .enumerate()
                 .map(|(nth, element)| format!("nth {nth}: {}", describe_element(element)))
                 .collect();
-            return Err(Miss::new(
+            // A list still filling or filtering (a search typed a moment ago)
+            // may narrow to one: a poll waits for the window to settle first.
+            let mut miss = Miss::new(
                 "ambiguous",
                 format!(
                     "{count} elements match {} in {}; add `nth` or a more exact name: {}",
@@ -1104,7 +1379,9 @@ fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {
                     read.window.describe(),
                     listed.join("; ")
                 ),
-            ));
+            );
+            miss.settle_digest = Some(digest(read));
+            return Err(miss);
         }
     };
     if chosen
@@ -1124,16 +1401,208 @@ fn pick(read: &Read, spec: &ElementSpec) -> Result<Found, Miss> {
     Ok(Found {
         window: read.window.clone(),
         element: chosen.clone(),
+        fallback: role_note
+            .as_ref()
+            .and_then(|_| pick_with(read, spec, false).err()),
+        role_note,
+        digest: digest(read),
     })
 }
 
-/// `Ok(observed)` when the check holds against this read.
-fn evaluate(check: &Check, read: &Read) -> Result<Option<String>, Miss> {
+/// A digest of what a read shows, without its per-read element tokens: two
+/// reads with the same digest show the same elements in the same places.
+fn digest(read: &Read) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for element in &read.elements {
+        let mut element = element.clone();
+        if let Some(fields) = element.as_object_mut() {
+            fields.remove("element_token");
+        }
+        element.to_string().hash(&mut hasher);
+    }
+    read.markdown.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Role families that are pressed alike. On a web page whether a control is
+/// a button or a link is rarely visible, and models confuse the two; pressing
+/// either does the same. Toggles, choices and menus keep their own roles, and
+/// so does a toggle button (see [`toggles`]).
+const PRESSED_ALIKE: &[&str] = &["button", "link"];
+
+fn pressed_alike(role: &str) -> bool {
+    PRESSED_ALIKE.contains(&role_family(role).as_str())
+}
+
+/// A toggle button, or anything with a pressed or checked state: pressing it
+/// changes that state, so it never stands in for a button or link.
+fn toggles(role: &str, element: Option<&Value>) -> bool {
+    let normalized: String = role
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if normalized.contains("toggle") {
+        return true;
+    }
+    let Some(element) = element else {
+        return false;
+    };
+    // Many web elements report AXSelected false, so only a set one counts.
+    ["checked", "pressed"]
+        .iter()
+        .any(|field| element.get(field).is_some_and(|value| !value.is_null()))
+        || element.get("selected").and_then(Value::as_bool) == Some(true)
+        || element
+            .get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "1" | "true" | "false" | "on" | "off" | "mixed"
+                )
+            })
+}
+
+/// When nothing of the named role matches: the elements of a role pressed
+/// alike that carry the exact name, if any. Only a button or link (never a
+/// toggle) stands in for the other, only for a lookup that presses or checks
+/// it, never for one that types into it or a pick by position, and never
+/// from a truncated read, where the role named may lie past the cut.
+fn other_roles<'r>(read: &'r Read, spec: &ElementSpec) -> Option<Vec<&'r Value>> {
+    let (Some(role), Some(name)) = (&spec.role, &spec.name) else {
+        return None;
+    };
+    if read.truncated
+        || spec.nth.is_some()
+        || !pressed_alike(role)
+        || toggles(role, None)
+        || matches!(spec.action, Some("set_value" | "type_text" | "drag"))
+    {
+        return None;
+    }
+    let needle = fold(name);
+    let role_of = |element: &Value| {
+        element
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let alike: Vec<&Value> = read
+        .elements
+        .iter()
+        .filter(|element| element.get("display_only").and_then(Value::as_bool) != Some(true))
+        .filter(|element| label_of(element).is_some_and(|label| fold(label) == needle))
+        .filter(|element| {
+            let other = role_of(element);
+            !role_matches(role, &other) && pressed_alike(&other) && !toggles(&other, Some(element))
+        })
+        .collect();
+    let visible: Vec<&Value> = alike
+        .iter()
+        .copied()
+        .filter(|element| has_area(element))
+        .collect();
+    let alike = if visible.is_empty() { alike } else { visible };
+    let alike = distinct(alike);
+    (!alike.is_empty()).then_some(alike)
+}
+
+/// The elements with each listed once. macOS lists a table's cells again
+/// under each AXColumn, as new elements with the same role, label and frame;
+/// the first of them stands for the element.
+fn distinct(found: Vec<&Value>) -> Vec<&Value> {
+    let mut places: Vec<(&str, Option<&str>, &Value)> = Vec::new();
+    found
+        .into_iter()
+        .filter(|element| {
+            // A zero-size frame says nothing about where an element is.
+            let Some(frame) = element
+                .get("frame")
+                .filter(|frame| frame.is_object() && has_area(element))
+            else {
+                return true;
+            };
+            let place = (
+                element
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                label_of(element),
+                frame,
+            );
+            if places.contains(&place) {
+                return false;
+            }
+            places.push(place);
+            true
+        })
+        .collect()
+}
+
+/// What a lookup that used another role says, so the caller learns the role.
+fn role_note_for(spec: &ElementSpec, used: &Value) -> String {
+    let role = used
+        .get("role")
+        .and_then(Value::as_str)
+        .map(role_family)
+        .unwrap_or_default();
+    format!(
+        "no {} here, so it used the {role} of that name, {}; name it as role \"{role}\" next time",
+        spec.describe(),
+        describe_element(used)
+    )
+}
+
+/// Nothing of the role named, and several elements of a role pressed alike
+/// have the exact name: no one of them is the one meant. A poll waits for the
+/// window to settle, as the role named may yet appear.
+fn several_alike(read: &Read, spec: &ElementSpec, alike: &[&Value]) -> Miss {
+    let listed: Vec<String> = alike
+        .iter()
+        .take(CANDIDATES_SHOWN)
+        .map(|element| describe_element(element))
+        .collect();
+    let mut miss = Miss::new(
+        "ambiguous",
+        format!(
+            "no {} in {}, and {} elements of other roles have that exact name; name the role \
+             of the one meant: {}",
+            spec.describe(),
+            read.window.describe(),
+            alike.len(),
+            listed.join("; ")
+        ),
+    );
+    miss.settle_digest = Some(digest(read));
+    miss.other_roles = true;
+    miss
+}
+
+/// `Ok((observed, role_note))` when the check holds against this read.
+/// `role_note` is set when it held on an element of a role pressed alike
+/// with the one named, because nothing had that role.
+fn evaluate(check: &Check, read: &Read) -> Result<(Option<String>, Option<String>), Miss> {
+    evaluate_with(check, read, true)
+}
+
+/// As [`evaluate`], with no element of another role standing in.
+fn evaluate_as_named(check: &Check, read: &Read) -> Result<(Option<String>, Option<String>), Miss> {
+    evaluate_with(check, read, false)
+}
+
+fn evaluate_with(
+    check: &Check,
+    read: &Read,
+    stand_in: bool,
+) -> Result<(Option<String>, Option<String>), Miss> {
     let element_spec = ElementSpec {
         nth: None,
         ..check.element.clone()
     };
-    let structured = if element_spec.role.is_some() || element_spec.name.is_some() {
+    let mut structured = if element_spec.role.is_some() || element_spec.name.is_some() {
         matches(read, &element_spec)
     } else {
         Vec::new()
@@ -1146,11 +1615,28 @@ fn evaluate(check: &Check, read: &Read) -> Result<Option<String>, Miss> {
         .filter(|line| row_matches(line, &check.element))
         .collect();
     let by_text_only = element_spec.role.is_none() && element_spec.name.is_none();
-    let present = if by_text_only {
+    let mut present = if by_text_only {
         !rows.is_empty()
     } else {
         !structured.is_empty() || (check.element.text.is_none() && !rows.is_empty())
     };
+    // Nothing has the role named: the exact name on an element of a role
+    // pressed alike holds a presence check, as a lookup would press it.
+    let mut substituted = false;
+    if stand_in && !present && !check.gone && check.element.text.is_none() {
+        match other_roles(read, &check.element) {
+            Some(alike) if alike.len() == 1 => {
+                structured = alike;
+                substituted = true;
+                present = true;
+            }
+            Some(alike) => {
+                return Err(several_alike(read, &check.element, &alike).in_window(&read.window));
+            }
+            None => {}
+        }
+    }
+    let noted = |element: &Value| substituted.then(|| role_note_for(&check.element, element));
     let window = &read.window;
     if check.gone {
         return if present {
@@ -1169,7 +1655,7 @@ fn evaluate(check: &Check, read: &Read) -> Result<Option<String>, Miss> {
             )
             .in_window(window))
         } else {
-            Ok(None)
+            Ok((None, None))
         };
     }
     if !present {
@@ -1193,14 +1679,17 @@ fn evaluate(check: &Check, read: &Read) -> Result<Option<String>, Miss> {
             .first()
             .map(|element| describe_element(element))
             .or_else(|| rows.first().map(|row| clip(row, 120)));
-        return Ok(observed);
+        return Ok((
+            observed,
+            structured.first().and_then(|element| noted(element)),
+        ));
     }
     let pool: Vec<&Value> = match check.element.nth {
         Some(nth) => structured.get(nth).copied().into_iter().collect(),
         None => structured.clone(),
     };
     if let Some(element) = pool.iter().find(|element| fields_hold(check, element)) {
-        return Ok(Some(describe_element(element)));
+        return Ok((Some(describe_element(element)), noted(element)));
     }
     let shown = pool
         .iter()
@@ -1251,19 +1740,48 @@ fn fields_hold(check: &Check, element: &Value) -> bool {
         }
     }
     if let Some(expected) = check.selected {
-        if selected_state(element).unwrap_or(false) != expected {
+        // A mixed checkbox reads neither checked nor not checked.
+        if mixed_toggle(element) || selected_state(element).unwrap_or(false) != expected {
             return false;
         }
     }
     true
 }
 
+/// A toggle control's value that says it is mixed (indeterminate): "2" on
+/// macOS, "mixed" elsewhere.
+fn mixed_value(element: &Value) -> bool {
+    element
+        .get("value")
+        .and_then(Value::as_str)
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "2" | "mixed"))
+}
+
+fn toggle_role(element: &Value) -> bool {
+    element
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| {
+            matches!(
+                role_family(role).as_str(),
+                "checkbox" | "radiobutton" | "switch"
+            ) || matches!(bare_role(role).as_str(), "togglebutton" | "checkmenuitem")
+        })
+}
+
+fn mixed_toggle(element: &Value) -> bool {
+    toggle_role(element) && mixed_value(element)
+}
+
 /// An element's on/off state. For a toggle control (checkbox, radio,
 /// switch) its checked value ("1"/"0", "true"/"false", "on"/"off") wins:
 /// Chromium reports web checkboxes as value "1" with AXSelected false,
-/// because AXSelected means list selection, not checked. Otherwise the
-/// platform's `selected` flag, else that value.
+/// because AXSelected means list selection, not checked. A mixed toggle
+/// has none. Otherwise the platform's `selected` flag, else that value.
 fn selected_state(element: &Value) -> Option<bool> {
+    if mixed_toggle(element) {
+        return None;
+    }
     let checked = element
         .get("value")
         .and_then(Value::as_str)
@@ -1281,6 +1799,37 @@ fn selected_state(element: &Value) -> Option<bool> {
         return checked;
     }
     element.get("selected").and_then(Value::as_bool).or(checked)
+}
+
+/// A checkbox's or switch's state, as `toggle_state` reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Toggle {
+    Checked,
+    NotChecked,
+    /// Indeterminate: neither, so it is never "already" in a wanted state.
+    Mixed,
+}
+
+/// A checkbox's or switch's checked state, or None when the element is no
+/// such control or its state cannot be read.
+pub(crate) fn toggle_state(element: &Value) -> Option<Toggle> {
+    let role = element.get("role").and_then(Value::as_str)?;
+    let bare = bare_role(role);
+    let toggle = role_family(role) == "checkbox"
+        || matches!(bare.as_str(), "switch" | "togglebutton" | "checkmenuitem");
+    if !toggle {
+        return None;
+    }
+    if mixed_value(element) {
+        return Some(Toggle::Mixed);
+    }
+    selected_state(element).map(|on| {
+        if on {
+            Toggle::Checked
+        } else {
+            Toggle::NotChecked
+        }
+    })
 }
 
 /// Display-only rows (static text and other rows without an element index)
@@ -1314,7 +1863,14 @@ pub(crate) fn display_rows(read: &Read, spec: &ElementSpec) -> Vec<Value> {
                 }
             }
             if let Some(name) = &spec.name {
-                if !has_word_start(&folded, &fold(name)) {
+                let matched = if spec.exact {
+                    label
+                        .as_deref()
+                        .is_some_and(|label| fold(label) == fold(name))
+                } else {
+                    has_word_start(&folded, &fold(name))
+                };
+                if !matched {
                     return None;
                 }
             }
@@ -1345,7 +1901,12 @@ fn row_matches(row: &str, spec: &ElementSpec) -> bool {
         }
     }
     if let Some(name) = &spec.name {
-        if !has_word_start(&folded, &fold(name)) {
+        let matched = if spec.exact {
+            row_label(row).is_some_and(|label| fold(label) == fold(name))
+        } else {
+            has_word_start(&folded, &fold(name))
+        };
+        if !matched {
             return false;
         }
     }
@@ -1361,6 +1922,18 @@ fn row_matches(row: &str, spec: &ElementSpec) -> bool {
         }
     }
     spec.text.is_some() || spec.name.is_some()
+}
+
+/// The quoted label of a tree row such as `- [3] AXButton "Delete" ...`.
+fn row_label(row: &str) -> Option<&str> {
+    let rest = row.trim_start_matches("- ");
+    let rest = match rest.strip_prefix('[') {
+        Some(indexed) => indexed.split_once("] ")?.1,
+        None => rest,
+    };
+    let after_role = rest.split_once(' ')?.1.trim_start();
+    let inner = after_role.strip_prefix('"')?;
+    inner.find('"').map(|end| &inner[..end])
 }
 
 fn near_misses(read: &Read, spec: &ElementSpec) -> String {
@@ -1510,7 +2083,12 @@ fn has_word_start(haystack: &str, needle: &str) -> bool {
 }
 
 fn fold(text: &str) -> String {
-    text.trim().to_lowercase()
+    // Names compare the way readings show them: trimmed, any run of
+    // whitespace (including a newline) as one space, and in any case.
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1586,6 +2164,8 @@ mod tests {
             },
             elements,
             markdown: markdown.to_owned(),
+            truncated: false,
+            menus: true,
         }
     }
 
@@ -1595,7 +2175,7 @@ mod tests {
             "element_token": format!("s00000001:{index}"),
             "role": role,
             "label": label,
-            "frame": {"x": 0, "y": 0, "w": 10, "h": 10},
+            "frame": {"x": 0, "y": index * 20, "w": 10, "h": 10},
         })
     }
 
@@ -1624,6 +2204,23 @@ mod tests {
         assert_eq!(pick(&read, &field).unwrap().element["element_index"], 3);
         assert_eq!(role_family("Push Button"), "button");
         assert_eq!(role_family("Hyperlink"), "link");
+    }
+
+    #[test]
+    fn an_exact_name_ignores_runs_of_whitespace() {
+        let read = read(
+            vec![
+                element(1, "AXButton", "  Save\n  changes "),
+                element(2, "AXButton", "Save changes as"),
+            ],
+            "",
+        );
+        let spec = ElementSpec {
+            role: Some("button".into()),
+            name: Some("Save Changes".into()),
+            ..Default::default()
+        };
+        assert_eq!(pick(&read, &spec).unwrap().element["element_index"], 1);
     }
 
     #[test]
@@ -1845,6 +2442,299 @@ mod tests {
         );
     }
 
+    fn button(name: &str) -> ElementSpec {
+        ElementSpec {
+            role: Some("button".into()),
+            name: Some(name.into()),
+            exact: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_link_stands_in_for_a_button_of_the_same_exact_name() {
+        // A web "Edit billing" control is a link; models ask for a button.
+        let read = read(
+            vec![
+                element(3, "AXButton", "Cancel"),
+                element(46, "AXLink", "Edit billing"),
+                element(47, "AXLink", "Billing history"),
+            ],
+            "",
+        );
+        let found = pick(&read, &button("Edit billing")).unwrap();
+        assert_eq!(found.element["element_index"], 46);
+        // Without the stand-in, the lookup would have missed as before.
+        let fallback = found.fallback.clone().unwrap();
+        assert_eq!(fallback.code, "not_found");
+        assert!(
+            fallback
+                .message
+                .contains("nearest: [46] AXLink \"Edit billing\""),
+            "{}",
+            fallback.message
+        );
+        let note = found.role_note.unwrap();
+        assert!(
+            note.contains("no button \"Edit billing\" (exact) here, so it used the link")
+                && note.contains("[46] AXLink \"Edit billing\"")
+                && note.contains("role \"link\""),
+            "{note}"
+        );
+        // And the other way round, and for a click that names no exactness.
+        let read_button = read_with(vec![element(5, "AXButton", "Sign in")]);
+        let link = ElementSpec {
+            role: Some("link".into()),
+            name: Some("sign in".into()),
+            action: Some("click"),
+            ..Default::default()
+        };
+        assert_eq!(
+            pick(&read_button, &link).unwrap().element["element_index"],
+            5
+        );
+        // A real match of the role named never gives way to a stand-in.
+        let both = read_with(vec![
+            element(1, "AXLink", "Edit billing"),
+            element(2, "AXButton", "Edit billing"),
+        ]);
+        let found = pick(&both, &button("Edit billing")).unwrap();
+        assert_eq!(found.element["element_index"], 2);
+        assert!(found.role_note.is_none());
+    }
+
+    fn read_with(elements: Vec<Value>) -> Read {
+        read(elements, "")
+    }
+
+    #[test]
+    fn a_table_cell_repeated_under_its_column_is_one_element() {
+        // macOS lists each cell again under AXColumn: same role, label and
+        // frame, another index.
+        let mut copy = element(5, "AXLink", "Juniper Dental");
+        copy["frame"] = element(2, "AXLink", "Juniper Dental")["frame"].clone();
+        let table = read_with(vec![
+            element(1, "AXRow", ""),
+            element(2, "AXLink", "Juniper Dental"),
+            element(3, "AXLink", "Juniper Electric"),
+            element(4, "AXColumn", ""),
+            copy,
+        ]);
+        let spec = ElementSpec {
+            role: Some("link".into()),
+            name: Some("Juniper Dental".into()),
+            ..Default::default()
+        };
+        assert_eq!(pick(&table, &spec).unwrap().element["element_index"], 2);
+        // Named as a button, the link stands in once, not as two links.
+        let stand_in = pick(&table, &button("Juniper Dental")).unwrap();
+        assert_eq!(stand_in.element["element_index"], 2);
+        assert!(stand_in.role_note.is_some());
+        // A same-named link elsewhere is still a second element.
+        let mut elsewhere = table.elements.clone();
+        elsewhere.push(element(6, "AXLink", "Juniper Dental"));
+        let miss = pick(&read_with(elsewhere), &spec).unwrap_err();
+        assert_eq!(miss.code, "ambiguous");
+        assert!(
+            miss.message.contains("2 elements match"),
+            "{}",
+            miss.message
+        );
+        // `nth` counts the elements as the message lists them.
+        assert!(miss.message.contains("nth 1: [6]"), "{}", miss.message);
+        let mut elsewhere = table.elements.clone();
+        elsewhere.push(element(6, "AXLink", "Juniper Dental"));
+        let second = ElementSpec {
+            nth: Some(1),
+            ..spec.clone()
+        };
+        let found = pick(&read_with(elsewhere), &second).unwrap();
+        assert_eq!(found.element["element_index"], 6);
+        // Zero-size elements are never taken for one another.
+        let mut hidden = element(7, "AXButton", "Remove");
+        hidden["frame"] = json!({"x": 0, "y": 0, "w": 0, "h": 0});
+        let mut other = element(8, "AXButton", "Remove");
+        other["frame"] = hidden["frame"].clone();
+        let miss = pick(&read_with(vec![hidden, other]), &button("Remove")).unwrap_err();
+        assert_eq!(miss.code, "ambiguous");
+    }
+
+    #[test]
+    fn a_stand_in_needs_one_exact_name_of_a_role_pressed_alike() {
+        // Two links of that exact name: never guess between them.
+        let twins = read_with(vec![
+            element(1, "AXLink", "Edit billing"),
+            element(2, "AXLink", "Edit billing"),
+        ]);
+        let miss = pick(&twins, &button("Edit billing")).unwrap_err();
+        assert_eq!(miss.code, "ambiguous");
+        assert!(
+            miss.settle_digest.is_some(),
+            "waits for the window to settle"
+        );
+        assert!(
+            miss.message
+                .contains("2 elements of other roles have that exact name")
+                && miss.message.contains("[1] AXLink")
+                && miss.message.contains("[2] AXLink"),
+            "{}",
+            miss.message
+        );
+        // Only a longer label: no stand-in, the usual miss.
+        let longer = read_with(vec![element(1, "AXLink", "Edit billing details")]);
+        let miss = pick(&longer, &button("Edit billing")).unwrap_err();
+        assert_eq!(miss.code, "not_found");
+        let loose = ElementSpec {
+            exact: false,
+            ..button("Edit billing")
+        };
+        assert_eq!(pick(&longer, &loose).unwrap_err().code, "not_found");
+        // A role not pressed alike, or a toggle, never stands in: the usual
+        // miss, which waits its whole time.
+        for role in ["AXStaticText", "AXCheckBox", "AXMenuItem", "AXTextField"] {
+            let other = read_with(vec![element(1, role, "Edit billing")]);
+            let miss = pick(&other, &button("Edit billing")).unwrap_err();
+            assert_eq!(miss.code, "not_found", "{role}");
+            assert!(miss.worth_waiting(), "{role}");
+        }
+        // A toggle button, or a button with a pressed or checked state, does
+        // not stand in for a link, and a toggle button asked for takes no link.
+        let link_bold = ElementSpec {
+            role: Some("link".into()),
+            ..button("Bold")
+        };
+        let toggle_button = read_with(vec![element(1, "toggle button", "Bold")]);
+        assert_eq!(
+            pick(&toggle_button, &link_bold).unwrap_err().code,
+            "not_found"
+        );
+        for (field, value) in [
+            ("checked", json!(false)),
+            ("pressed", json!(true)),
+            ("selected", json!(true)),
+            ("value", json!("0")),
+        ] {
+            let mut toggle = element(1, "push button", "Bold");
+            toggle[field] = value;
+            let link = ElementSpec {
+                role: Some("link".into()),
+                ..button("Bold")
+            };
+            assert_eq!(
+                pick(&read_with(vec![toggle]), &link).unwrap_err().code,
+                "not_found",
+                "{field}"
+            );
+        }
+        let toggle = ElementSpec {
+            role: Some("toggle button".into()),
+            ..button("Bold")
+        };
+        let bold = read_with(vec![element(1, "link", "Bold")]);
+        assert_eq!(pick(&bold, &toggle).unwrap_err().code, "not_found");
+        // Typing, or a pick by position, keeps the role named.
+        let link = read_with(vec![element(1, "AXLink", "Edit billing")]);
+        for spec in [
+            ElementSpec {
+                action: Some("set_value"),
+                ..button("Edit billing")
+            },
+            ElementSpec {
+                nth: Some(0),
+                ..button("Edit billing")
+            },
+        ] {
+            assert_eq!(pick(&link, &spec).unwrap_err().code, "not_found");
+        }
+    }
+
+    #[test]
+    fn a_truncated_read_takes_no_stand_in() {
+        // The read stopped at its budget: a button of that name may lie past
+        // the cut, so the link near the top is not taken, nor several links
+        // called ambiguous.
+        let mut cut = read_with(vec![element(1, "AXLink", "Edit billing")]);
+        cut.truncated = true;
+        let miss = pick(&cut, &button("Edit billing")).unwrap_err();
+        assert_eq!(miss.code, "not_found");
+        assert!(miss.settle_digest.is_none());
+        cut.elements.push(element(2, "AXLink", "Edit billing"));
+        assert_eq!(
+            pick(&cut, &button("Edit billing")).unwrap_err().code,
+            "not_found"
+        );
+        let check = Check::parse(&json!({"role": "button", "name": "Edit billing"}), 0).unwrap();
+        assert_eq!(evaluate(&check, &cut).unwrap_err().code, "not_found");
+    }
+
+    #[test]
+    fn a_presence_check_holds_on_the_stand_in_and_says_so() {
+        let mut link = element(46, "AXLink", "Edit billing");
+        link["enabled"] = json!(true);
+        let read = read_with(vec![link]);
+        let check = |raw: Value| Check::parse(&raw, 0).unwrap();
+        let (observed, note) = evaluate(
+            &check(
+                json!({"role": "button", "name": "Edit billing", "exact": true, "enabled": true}),
+            ),
+            &read,
+        )
+        .unwrap();
+        assert_eq!(observed.unwrap(), "[46] AXLink \"Edit billing\"");
+        assert!(note.unwrap().contains("used the link"));
+        // A gone check stays about the role named.
+        assert!(evaluate(
+            &check(json!({"role": "button", "name": "Edit billing", "gone": true})),
+            &read
+        )
+        .is_ok());
+        // Only static text by that name: not found, waiting its whole time.
+        let text = read_with(vec![element(1, "AXStaticText", "Edit billing")]);
+        let miss = evaluate(
+            &check(json!({"role": "button", "name": "Edit billing"})),
+            &text,
+        )
+        .unwrap_err();
+        assert_eq!(miss.code, "not_found");
+        assert!(miss.settle_digest.is_none());
+    }
+
+    #[test]
+    fn a_stand_in_waits_for_a_window_whose_content_stops_changing() {
+        let mut settle = Settle::default();
+        let age = |settle: &mut Settle| {
+            settle.since = settle
+                .since
+                .map(|(_, digest)| (Instant::now() - OTHER_ROLE_SETTLE, digest));
+        };
+        let page = |label: &str| {
+            digest(&read_with(vec![
+                element(1, "AXLink", "Save"),
+                element(2, "AXStaticText", label),
+            ]))
+        };
+        assert!(
+            !settle.settled(Some(page("Loading"))),
+            "first sight starts the clock"
+        );
+        age(&mut settle);
+        // Same element count, other content: the window is still changing.
+        assert!(!settle.settled(Some(page("Loaded"))), "changed: start over");
+        age(&mut settle);
+        assert!(
+            settle.settled(Some(page("Loaded"))),
+            "unchanged for the settle time"
+        );
+        assert!(!settle.settled(None), "any other result starts over");
+        // A read's tokens change every time; its content does not.
+        let mut again = element(1, "AXLink", "Save");
+        again["element_token"] = json!("s00000002:1");
+        assert_eq!(
+            digest(&read_with(vec![element(1, "AXLink", "Save")])),
+            digest(&read_with(vec![again]))
+        );
+    }
+
     #[test]
     fn checks_read_values_static_text_and_absence() {
         let mut field = element(5, "AXTextField", "Email");
@@ -1870,6 +2760,49 @@ mod tests {
         assert!(evaluate(&check(json!({"text": "Error", "gone": true})), &read).is_ok());
         let still = evaluate(&check(json!({"text": "Saved", "gone": true})), &read).unwrap_err();
         assert_eq!(still.code, "still_present");
+    }
+
+    #[test]
+    fn an_exact_name_never_takes_a_longer_label() {
+        let read = read(
+            vec![element(4, "AXButton", "Delete all")],
+            "- [0] AXWindow \"Doc\"\n  - [4] AXButton \"Delete all\"\n  - AXStaticText \"Delete all rows\"",
+        );
+        let loose = ElementSpec {
+            role: Some("button".into()),
+            name: Some("delete".into()),
+            ..Default::default()
+        };
+        assert_eq!(pick(&read, &loose).unwrap().element["element_index"], 4);
+        let exact = ElementSpec {
+            exact: true,
+            ..loose
+        };
+        assert_eq!(pick(&read, &exact).unwrap_err().code, "not_found");
+        let whole = ElementSpec {
+            name: Some("DELETE ALL".into()),
+            ..exact.clone()
+        };
+        assert_eq!(pick(&read, &whole).unwrap().element["element_index"], 4);
+        let check = |raw: Value| Check::parse(&raw, 0).unwrap();
+        assert!(evaluate(&check(json!({"name": "Delete"})), &read).is_ok());
+        assert_eq!(
+            evaluate(&check(json!({"name": "Delete", "exact": true})), &read)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert!(evaluate(
+            &check(json!({"role": "button", "name": "delete all", "exact": true, "enabled": true})),
+            &read
+        )
+        .is_ok());
+        assert_eq!(
+            row_label("- [4] AXButton \"Delete all\" (x)"),
+            Some("Delete all")
+        );
+        assert_eq!(row_label("- AXStaticText \"Saved\""), Some("Saved"));
+        assert_eq!(row_label("- AXGroup"), None);
     }
 
     #[test]

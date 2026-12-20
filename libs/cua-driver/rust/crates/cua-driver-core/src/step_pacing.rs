@@ -16,8 +16,8 @@
 //! both waits (see [`BATCH_GLIDE_WAIT`] and [`BATCH_REPORT_WINDOW`]). The
 //! cursor keeps gliding and the window watch keeps running detached, so only
 //! the time the step is held up changes. A direct call keeps the full waits,
-//! and so does the last step of a `run_steps` batch, which reports what the
-//! batch left open.
+//! and the last step of a `run_steps` batch ([`StepPacing::Last`]) keeps the
+//! full window watch, which reports what the batch left open.
 //!
 //! The marker is a task-local set by the batch executors. Callers cannot set it
 //! through arguments, and a daemon operator can turn the shortening off with
@@ -31,23 +31,29 @@ use std::time::Duration;
 /// other value, or none, applies the batch pacing.
 pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 
-/// Longest a batched step waits for the agent cursor to arrive. The glide
-/// itself still plays to the end.
-pub const BATCH_GLIDE_WAIT: Duration = Duration::from_millis(120);
+/// Longest a batched step waits for the agent cursor to arrive: not at all.
+/// The glide itself still plays to the end; the action does not need the
+/// overlay cursor at its target, and a 120 ms wait was about a tenth of a
+/// nine-step batch.
+pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
 
 /// How long a batched step waits for a window change to show before it returns.
 /// The watch continues detached for the rest of its deadline, and a late change
-/// is reported on the next action's result.
-pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(100);
+/// is reported on the next action's result. One poll of the default 25 ms
+/// watch: the next step's lookup reads the window anyway.
+pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(25);
 
 /// The role of the action being dispatched within the current tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepPacing {
-    /// A direct call, or the last step of a batch: full waits.
+    /// A direct call, or a batch of one step: full waits.
     #[default]
     Single,
     /// A step that another step follows: shortened waits.
     Batched,
+    /// The last step of a batch of several: the full window watch, so the
+    /// batch's result reports what it left open, and no wait for the glide.
+    Last,
 }
 
 tokio::task_local! {
@@ -86,7 +92,7 @@ fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
 pub fn glide_wait_limit(direct: Duration) -> Duration {
     match current() {
         StepPacing::Single => direct,
-        StepPacing::Batched => direct.min(BATCH_GLIDE_WAIT),
+        StepPacing::Batched | StepPacing::Last => direct.min(BATCH_GLIDE_WAIT),
     }
 }
 
@@ -94,7 +100,7 @@ pub fn glide_wait_limit(direct: Duration) -> Duration {
 /// window of a direct call.
 pub fn report_window(direct: Duration) -> Duration {
     match current() {
-        StepPacing::Single => direct,
+        StepPacing::Single | StepPacing::Last => direct,
         StepPacing::Batched => direct.min(BATCH_REPORT_WINDOW),
     }
 }
@@ -129,9 +135,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_caps_never_lengthen_a_shorter_wait() {
+        scope(StepPacing::Last, async {
+            // The last step of a batch keeps the full watch, not the glide.
+            assert_eq!(glide_wait_limit(Duration::from_secs(8)), BATCH_GLIDE_WAIT);
+            assert_eq!(
+                report_window(Duration::from_millis(300)),
+                Duration::from_millis(300)
+            );
+        })
+        .await;
         scope(StepPacing::Batched, async {
-            let short = Duration::from_millis(40);
-            assert_eq!(glide_wait_limit(short), short);
+            let short = Duration::from_millis(10);
+            assert!(glide_wait_limit(short) <= short);
             assert_eq!(report_window(short), short);
         })
         .await;
