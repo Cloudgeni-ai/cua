@@ -12,6 +12,16 @@ fn is_selectable_container_role(role: &str) -> bool {
     matches!(role, "AXRow" | "AXCell" | "AXListItem" | "AXImage")
 }
 
+/// The read-back that confirmed a selection `select_nearest_container`
+/// reported for `role`, as its result names it.
+pub fn selection_read_back(role: &str) -> &'static str {
+    if role == "AXList" {
+        "AXSelectedChildren holds the item"
+    } else {
+        "AXSelected=true"
+    }
+}
+
 /// The accessibility reads and writes the nearest-container selection walk
 /// needs, so the walk itself can be checked against a fake tree.
 trait SelectionTree {
@@ -515,6 +525,11 @@ mod tests {
         for role in ["AXButton", "AXTextField", "AXWindow", "AXOutline"] {
             assert!(!is_selectable_container_role(role), "{role}");
         }
+        assert_eq!(selection_read_back("AXRow"), "AXSelected=true");
+        assert_eq!(
+            selection_read_back("AXList"),
+            "AXSelectedChildren holds the item"
+        );
     }
 
     /// A fake accessibility tree: each node's role, parent, `AXSelected`, and
