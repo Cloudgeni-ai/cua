@@ -2559,7 +2559,8 @@ fn perform_ax_click(
                 return Ok(AxClickOutcome::verified(
                     format!(
                         "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\"; \
-                         confirmed AXSelected=true."
+                         confirmed {}.",
+                        crate::input::ax_actions::selection_read_back(&selected_role)
                     ),
                     false,
                 ));
@@ -2731,7 +2732,8 @@ fn perform_ax_click(
                 return Ok(AxClickOutcome::verified(
                     format!(
                         "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\" \
-                         after AXPress returned {err}; confirmed AXSelected=true."
+                         after AXPress returned {err}; confirmed {}.",
+                        crate::input::ax_actions::selection_read_back(&selected_role)
                     ),
                     false,
                 ));
