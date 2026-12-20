@@ -59,7 +59,7 @@ pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
 /// `SetSessionIdentity(key, label, avatar, authoritative)`: a per-cursor
 /// display name and inline PNG avatar on the badge.
-pub const SESSION_IDENTITY_API_VERSION: u32 = 13;
+pub const SESSION_IDENTITY_API_VERSION: u32 = 14;
 
 #[derive(Debug, Clone)]
 struct ShellWindow {
@@ -839,7 +839,7 @@ pub fn set_session_label(label: &str) {
 }
 
 /// The name (and inline PNG avatar) the helper paints on its one cursor
-/// badge, for the session `key` that drives it now. Helper v13 paints the
+/// badge, for the session `key` that drives it now. Helper v14 paints the
 /// avatar; older helpers paint the name only. The helper never receives an
 /// avatar URL.
 pub fn set_session_identity(key: &str, label: &str, avatar_png: &str) {
@@ -1350,11 +1350,13 @@ mod tests {
     #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v12 draws the tip, not the canvas centre, on the cursor point.
-        // v13 adds the per-cursor identity (name and avatar) badge.
+        // v13 adds Move(id, x, y) for compositor-side window placement.
+        // v14 adds the per-cursor identity (name and avatar) badge.
+        assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("SetSessionIdentity(key, label, avatar, authoritative)"));
-        assert_eq!(SESSION_IDENTITY_API_VERSION, 13);
-        assert!(EXTENSION_SOURCE.contains("return 13;"));
+        assert_eq!(SESSION_IDENTITY_API_VERSION, 14);
+        assert!(EXTENSION_SOURCE.contains("return 14;"));
+        assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
         assert!(EXTENSION_SOURCE.contains("function drawCursorHalo"));
@@ -1384,7 +1386,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], 13);
+        assert_eq!(metadata["version"], 14);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

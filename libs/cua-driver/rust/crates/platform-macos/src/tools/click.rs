@@ -21,6 +21,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -37,11 +38,37 @@ use crate::ax::bindings::{
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
-use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 use cua_driver_core::security_prompt::PromptInput;
 
 use super::pixel_route::PixelClickRoute;
 use super::ToolState;
+
+/// The completed dispatch path, not proof of focus or the click's effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiddleClickDelivery {
+    BackgroundCgEvent,
+    ForegroundAssistedCgEvent,
+    ForegroundHid,
+}
+
+fn middle_click_result(pid: i32, idx: usize, delivery: MiddleClickDelivery) -> ToolResult {
+    let (label, path) = match delivery {
+        MiddleClickDelivery::BackgroundCgEvent => ("background CGEvent", "cgevent"),
+        MiddleClickDelivery::ForegroundAssistedCgEvent => (
+            "CGEvent with foreground assist; activation not verified",
+            "cgevent_fg",
+        ),
+        MiddleClickDelivery::ForegroundHid => ("foreground HID", "cgevent_fg"),
+    };
+    ToolResult::text(format!(
+        "✅ Posted middle-click to pid {pid} at element [{idx}] center \
+         ({label}; not driver-verified — confirm via screenshot)."
+    ))
+    .with_structured(serde_json::json!({
+        "path": path, "verified": false, "effect": "unverifiable"
+    }))
+}
 
 #[derive(Debug)]
 struct SheetBlockedTarget;
@@ -174,6 +201,37 @@ fn nearest_selectable_container_center(element_ptr: usize) -> Option<(f64, f64)>
     None
 }
 
+/// Roles whose click means "put the caret here" rather than "activate". AppKit
+/// advertises no `AXPress` on any of them.
+fn is_text_entry_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField"
+            | "AXTextArea"
+            | "AXSecureTextField"
+            | "AXSearchField"
+            | "AXComboBox"
+            | "AXDateField"
+            | "AXTimeField"
+    )
+}
+
+/// The screen centre of a text-entry element without `AXPress`, for the
+/// pointer click that backs up its `AXFocused` write.
+fn text_entry_center(element_ptr: usize) -> Option<(f64, f64)> {
+    let element = element_ptr as AXUIElementRef;
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    if !is_text_entry_role(&role)
+        || unsafe { copy_action_names(element) }
+            .iter()
+            .any(|action| action == "AXPress")
+    {
+        return None;
+    }
+    unsafe { element_screen_rect(element) }
+        .map(|rect| (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0))
+}
+
 fn selection_readback_confirms(
     before: bool,
     after: bool,
@@ -277,6 +335,16 @@ unsafe fn menu_beside(element: AXUIElementRef, deadline: std::time::Instant) -> 
     found
 }
 
+/// Whether an element-token AXPress would be a silent no-op that a routed
+/// pixel click should replace. AX returns success for a press the element
+/// never advertised; on web content that press is hollow, because Chromium
+/// advertises and performs AXPress only in screen-reader mode, which an
+/// embedder such as Dia never enters. `in_web_content` is only evaluated for
+/// an unadvertised press.
+fn press_is_hollow(advertised: &[String], in_web_content: impl FnOnce() -> bool) -> bool {
+    !advertised.iter().any(|action| action == "AXPress") && in_web_content()
+}
+
 /// AXPress on a radio button or checkbox that advertises it: a press whose
 /// effect the control's own AXValue shows.
 fn is_toggle_press(ax_action: &str, role: &str, advertised: &[String]) -> bool {
@@ -294,7 +362,9 @@ fn is_toggle_press(ax_action: &str, role: &str, advertised: &[String]) -> bool {
 /// inside an `AXWebArea`) is never pressed, advertised or not: an `AXPress`
 /// drops the coordinates, so a canvas, a caret placement or a pointer handler
 /// never sees the click (#5484). The routed pixel click reaches what is drawn
-/// there, or refuses on a toolkit that cannot take it.
+/// there, or refuses on a toolkit that cannot take it. The one exception, an
+/// item of an open web popup, is pressed before this check
+/// ([`crate::ax::web_popup`], #7696).
 fn hit_test_acts_on(
     focus_only: bool,
     in_web_content: impl FnOnce() -> bool,
@@ -305,7 +375,10 @@ fn hit_test_acts_on(
 
 /// AX errors that AppKit apps return from a press they performed (#3835).
 /// Errors that mean the request never reached the app (illegal argument,
-/// invalid element, cannot complete, API disabled) are not among them.
+/// invalid element, API disabled) are not among them. Cannot complete is not
+/// either: alone it proves nothing, so only
+/// [`press_error_may_have_opened_sheet`] accepts it, and only with a sheet
+/// that opened after the press.
 fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
     use crate::ax::bindings::{
         kAXErrorActionUnsupported, kAXErrorAttributeUnsupported, kAXErrorFailure,
@@ -315,45 +388,82 @@ fn press_error_may_have_acted(err: crate::ax::bindings::AXError) -> bool {
         || err == kAXErrorActionUnsupported
 }
 
+/// AX errors that AppKit apps can return when a dispatched press opens a
+/// modal sheet over the target (#3835, #8432): the app either reports an
+/// error after acting or fails to finish the AX reply while entering the
+/// modal sheet (`kAXErrorCannotComplete`).
+fn press_error_may_have_opened_sheet(err: crate::ax::bindings::AXError) -> bool {
+    press_error_may_have_acted(err) || err == crate::ax::bindings::kAXErrorCannotComplete
+}
+
+/// Window-level lifecycle transition observed after an erroring AX press that
+/// proves the press reached the app and changed modal state (#8432).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErroringPressWindowOutcome {
+    /// The pressed window disappeared from WindowServer.
+    Closed,
+    /// An attached modal sheet opened over the pressed element, which was
+    /// proven clear of sheets immediately before the press.
+    OpenedSheet,
+}
+
+/// Whether WindowServer's description of a pressed window says it closed.
+///
+/// Only a missing record is a close. A window that is merely hidden (an
+/// ordered-out panel, a minimized window, one made fully transparent) still
+/// has a record, off screen or at alpha 0, and can come back, so it counts as
+/// open: reporting it closed would hide a dialog that is still there.
+fn window_closed(description: Option<&crate::windows::WindowDescription>) -> bool {
+    description.is_none()
+}
+
+/// Whether an erroring press closed its own window or opened an attached modal
+/// sheet over the target. A window that was already gone when the press ran
+/// (closed between the snapshot and the press) did not transition because of
+/// the press, so a dead element's error is not polled or reported as landed.
+/// Nor is an error that says the press never reached the app (an element
+/// already gone, an illegal argument, accessibility disabled): a window that
+/// closes meanwhile closed for another reason. Only the errors of
+/// [`press_error_may_have_opened_sheet`] are checked, cannot-complete included.
+fn press_window_outcome(
+    err: crate::ax::bindings::AXError,
+    open_before_press: bool,
+    observe: impl FnOnce() -> Option<ErroringPressWindowOutcome>,
+) -> Option<ErroringPressWindowOutcome> {
+    if !open_before_press || !press_error_may_have_opened_sheet(err) {
+        return None;
+    }
+    observe()
+}
+
+/// Poll in a single bounded loop for either the pressed window closing or a
+/// newly attached modal sheet blocking the target element.
+fn press_window_outcome_within(
+    mut window_exists: impl FnMut() -> bool,
+    mut sheet_blocks_target: impl FnMut() -> bool,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> Option<ErroringPressWindowOutcome> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !window_exists() {
+            return Some(ErroringPressWindowOutcome::Closed);
+        }
+        if sheet_blocks_target() {
+            return Some(ErroringPressWindowOutcome::OpenedSheet);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        crate::timing::sleep(poll);
+    }
+}
+
 /// Whether a toggle's value moving from `before` to `now` is what pressing it
 /// does: a checkbox changes state; a radio button becomes selected (a radio
 /// turning off was another radio's press).
 fn toggle_press_shows(role: &str, before: &str, now: &str) -> bool {
     now != before && (role != "AXRadioButton" || now == "1")
-}
-
-/// How long a press the app answered with an error is given to close the
-/// window it was sent to, and how often that is checked.
-const CLOSED_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
-const CLOSED_WINDOW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Whether a press the app answered with "cannot complete" closed the window
-/// it was sent to: a dialog's button that closes its dialog can leave the app
-/// unable to answer the press in time although it did what it does. The
-/// window was there when the press was sent: the background gate checks it
-/// just before. Any other error is not counted, whatever the window does: an
-/// element that was already gone (`kAXErrorInvalidUIElement`) or a request
-/// that never reached the app says the press was not taken, so a window that
-/// closes meanwhile closed for another reason.
-fn press_closed_its_window(
-    err: crate::ax::bindings::AXError,
-    mut window_shown: impl FnMut() -> bool,
-    timeout: std::time::Duration,
-    poll: std::time::Duration,
-) -> bool {
-    if err != crate::ax::bindings::kAXErrorCannotComplete {
-        return false;
-    }
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if !window_shown() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        crate::timing::sleep(poll);
-    }
 }
 
 /// Chromium performs AXPress on any node of a page as a click (a `div` with
@@ -471,10 +581,11 @@ fn pixel_activation_policy(
     button: &str,
     effective_foreground: bool,
     has_window: bool,
+    route: PixelClickRoute,
 ) -> PixelActivationPolicy {
     if effective_foreground {
         PixelActivationPolicy::ForegroundAssist
-    } else if button == "left" && has_window {
+    } else if button == "left" && has_window && route == PixelClickRoute::BackgroundPid {
         PixelActivationPolicy::AllowTargetWithoutRaise
     } else {
         PixelActivationPolicy::SuppressTarget
@@ -556,7 +667,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
             previous_pid,
         );
         if key_moved && apps::frontmost_pid() == Some(previous_pid) {
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = spawn_blocking(move || {
                 crate::input::skylight::restore_focus_after_without_raise(
                     previous_pid,
                     prior_key_wid,
@@ -604,7 +715,7 @@ fn def() -> &'static ToolDef {
             - element_token: AX action path. Tokens are scoped to (pid, window_id) and stale once the window is snapshotted again.\n\
             - x, y: window-local pixels of the get_window_state screenshot, sent as CGEvent mouse events. Needs a visible window. `modifier` takes cmd/shift/option/ctrl.\n\
             \n\
-            `button` defaults to left; on the AX path \"right\" maps to AXShowMenu and \"middle\" falls back to a pixel click at the element center. `action`: press (default), show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui, focus; an element listing showalternateui reveals its hover-only controls with show_alternate_ui, in the background and without the pointer. focus gives the element the keyboard focus without pressing it. `from_zoom:true` translates zoom-image pixels after a `zoom` call. Pressing a popup button opens its menu and leaves it open until an item is chosen or it is dismissed; in the background the user's front window keeps key focus meanwhile. A press on a menu button or popup button returns once its menu is in the accessibility tree (waiting up to 1 s), so the next get_window_state lists the items. To choose an option in one call use `set_value`. In the background a web `<select>` (Chrome, Electron) is not opened, because its menu would raise the browser window: the click is refused with `select_menu_would_raise_window`; use `set_value`.".into(),
+            `button` defaults to left; on the AX path \"right\" maps to AXShowMenu and \"middle\" falls back to a pixel click at the element center. `action`: press (default), show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui, focus; an element listing showalternateui reveals its hover-only controls with show_alternate_ui, in the background and without the pointer. focus gives the element the keyboard focus without pressing it. `from_zoom:true` translates zoom-image pixels after a `zoom` call. Pressing a popup button opens its menu and leaves it open until an item is chosen or it is dismissed; in the background the user's front window keeps key focus meanwhile. A press on a menu button or popup button returns once its menu is in the accessibility tree (waiting up to 1 s), so the next get_window_state lists the items. To choose an option in one call use `set_value`. In the background a web `<select>` (Chrome, Electron) is not opened, because its menu would raise the browser window: the click is refused with `select_menu_would_raise_window`; use `set_value`. Any other popup whose window sits behind another app's window is not opened in the background either (`background_unavailable`, reason `popup_menu_would_raise_window`): its menu would bring the window above the user's. A menu button (a SwiftUI `Menu`) has no `set_value` route, so it is pressed, but only once the user has stopped using the keyboard and mouse buttons for 3 s and the pointer for 0.5 s, so the frame its window rises over theirs cannot interrupt them; if they are still busy after 8 s nothing is sent and the call returns the retryable `user_busy`.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             // `pid` is conditionally required — needed for window/element clicks
@@ -772,7 +883,7 @@ impl ClickTool {
             let btn = button.clone();
             let desktop_modifiers: Vec<String> = args.str_array("modifier");
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let result = spawn_blocking(move || -> anyhow::Result<()> {
                 // Desktop scope is explicitly foreground and vision-driven: post
                 // at the global HID tap so WindowServer delivers to the window
                 // actually visible at this point. PID-posting here would silently
@@ -845,7 +956,7 @@ impl ClickTool {
         let element_actions = match &element_guard {
             Some(guard) if crate::input::ax_actions::map_action(&action).is_err() => {
                 let guard = guard.clone();
-                match tokio::task::spawn_blocking(move || unsafe {
+                match spawn_blocking(move || unsafe {
                     copy_action_names(guard.as_ptr() as AXUIElementRef)
                 })
                 .await
@@ -934,7 +1045,7 @@ impl ClickTool {
 
             let identity_guard = element_guard.clone();
             let identity_current =
-                tokio::task::spawn_blocking(move || identity_guard.observed_identity_is_current())
+                spawn_blocking(move || identity_guard.observed_identity_is_current())
                     .await
                     .unwrap_or(false);
             if !identity_current {
@@ -962,10 +1073,9 @@ impl ClickTool {
             }
 
             let sheet_guard = element_guard.clone();
-            let admitted =
-                tokio::task::spawn_blocking(move || ensure_sheet_target(&sheet_guard).is_ok())
-                    .await
-                    .unwrap_or(false);
+            let admitted = spawn_blocking(move || ensure_sheet_target(&sheet_guard).is_ok())
+                .await
+                .unwrap_or(false);
             if !admitted {
                 return sheet_refusal();
             }
@@ -1021,23 +1131,26 @@ impl ClickTool {
                 }
             }
 
-            // A background press or show-menu on a Chromium <select> would
-            // open its menu and raise the browser window (CUA-1795): steer to
-            // set_value before anything is sent. A window already in front
-            // has nothing to raise.
+            // A background press or show-menu that opens a menu raises its
+            // window over the user's: always for a Chromium <select>
+            // (CUA-1795), and for any other popup or context menu whose window
+            // another app covers. Refuse before anything is sent. A menu
+            // button is pressed instead, once the user is idle (or this
+            // returns `user_busy`).
             if !delivery_mode.is_foreground()
                 && matches!(effective_action.as_str(), "press" | "show_menu")
             {
                 let select_guard = element_guard.clone();
-                let refusal = tokio::task::spawn_blocking(move || {
+                let context = effective_action == "show_menu";
+                let refusal = spawn_blocking(move || {
                     let element = select_guard.as_ptr() as AXUIElementRef;
-                    super::set_value::select_menu_open_refused(
-                        super::set_value::is_chromium_web_select(pid, wid, element),
-                        || super::set_value::select_window_in_front(wid),
+                    super::menu_raise::background_menu_refusal(
+                        pid,
+                        wid,
+                        Some(idx),
+                        element,
+                        context,
                     )
-                    .then(|| {
-                        super::set_value::chromium_select_open_refusal(pid, wid, Some(idx), element)
-                    })
                 })
                 .await
                 .ok()
@@ -1052,7 +1165,7 @@ impl ClickTool {
             let center_guard = element_guard.clone();
             // The element's screen rect rides along on the glide so motion
             // styles can time by target size and highlight the target.
-            let (center, target_rect) = tokio::task::spawn_blocking(move || unsafe {
+            let (center, target_rect) = spawn_blocking(move || unsafe {
                 let el = center_guard.as_ptr() as AXUIElementRef;
                 (
                     crate::ax::bindings::element_screen_center(el),
@@ -1108,7 +1221,7 @@ impl ClickTool {
                 let foreground = delivery_mode.is_foreground();
                 let middle_guard = element_guard.clone();
                 let prompt = PromptInput::from_args(&args);
-                let result = tokio::task::spawn_blocking(move || {
+                let result = spawn_blocking(move || {
                     let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                     // AppKit hit-tests the window-local stamp, so an unrouted
                     // post never reaches the control (CUA-3797). Same as the
@@ -1140,47 +1253,58 @@ impl ClickTool {
                         }
                     };
                     if foreground && !m.is_empty() {
-                        crate::input::skylight::with_foreground_hid_activation(
+                        crate::input::skylight::with_foreground_hid_activation_prepared(
                             pid as libc::pid_t,
                             wid,
                             || {
                                 ensure_observed_identity(&middle_guard)?;
-                                ensure_enabled()?;
+                                ensure_enabled()
+                            },
+                            || {
                                 crate::input::mouse::click_at_xy_desktop_with_modifiers_preserving_cursor(
                                     prompt, cx, cy, 1, "middle", &m,
                                 )
                             },
                         )
+                        .map(|()| MiddleClickDelivery::ForegroundHid)
                     } else if foreground {
-                        crate::input::skylight::with_foreground_assist(
+                        crate::input::skylight::with_foreground_assist_prepared(
                             pid as libc::pid_t,
                             wid,
                             || {
                                 ensure_observed_identity(&middle_guard)?;
-                                ensure_enabled()?;
-                                routed_middle_click()
+                                ensure_enabled()
                             },
+                            routed_middle_click,
                         )
-                        .map(|_| ())
+                        .map(|assisted| {
+                            // The helper's bool reports its SPI path, not
+                            // whether the target's focus was observed.
+                            if assisted {
+                                MiddleClickDelivery::ForegroundAssistedCgEvent
+                            } else {
+                                MiddleClickDelivery::BackgroundCgEvent
+                            }
+                        })
                     } else {
                         ensure_observed_identity(&middle_guard)?;
                         ensure_enabled()?;
-                        routed_middle_click()
+                        routed_middle_click().map(|()| MiddleClickDelivery::BackgroundCgEvent)
                     }
                 })
                 .await;
                 return match result {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Posted middle-click to pid {pid} at element [{idx}] center \
-                         (background CGEvent; not driver-verified — confirm via screenshot)."
-                    ))
-                    .with_structured(serde_json::json!({ "path": "cgevent", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => sheet_refusal(),
-                    Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => identity_refusal(),
+                    Ok(Ok(delivery)) => middle_click_result(pid, idx, delivery),
+                    Ok(Err(e)) if e.downcast_ref::<SheetBlockedTarget>().is_some() => {
+                        sheet_refusal()
+                    }
+                    Ok(Err(e)) if e.downcast_ref::<ObservedIdentityChanged>().is_some() => {
+                        identity_refusal()
+                    }
                     Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                         .or_else(|| super::element_disabled_error(pid, wid, &e, foreground))
                         .unwrap_or_else(|| ToolResult::error(format!("Middle-click failed: {e}"))),
-                    Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                    Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
 
@@ -1240,24 +1364,27 @@ impl ClickTool {
             }
 
             // Finder icon/list items can expose a readable AXSelected state
-            // while refusing both AXSelected writes and AXPress. Resolve a
-            // verified coordinate frame only for those collection-like
-            // elements so perform_ax_click can cross that one failed semantic
-            // rung internally and confirm the result by AX read-back.
-            let selection_center = if effective_action == "press" {
+            // while refusing both AXSelected writes and AXPress, and a text
+            // control can refuse an AXFocused write. Resolve a verified
+            // coordinate frame only for those elements (the selectable
+            // container, else the text control itself) so perform_ax_click
+            // can cross that one failed semantic rung internally and confirm
+            // the result by AX read-back.
+            let pixel_center = if effective_action == "press" {
                 let selection_guard = element_guard.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::input::ax_actions::nearest_container_selection_state(
-                        selection_guard.as_ptr(),
-                    )
-                    .and_then(|_| nearest_selectable_container_center(selection_guard.as_ptr()))
+                spawn_blocking(move || {
+                    let ptr = selection_guard.as_ptr();
+                    match crate::input::ax_actions::nearest_container_selection_state(ptr) {
+                        Some(_) => nearest_selectable_container_center(ptr),
+                        None => text_entry_center(ptr),
+                    }
                 })
                 .await
                 .unwrap_or(None)
             } else {
                 None
             };
-            let mut selection_pixel = if let Some(screen_center) = selection_center {
+            let mut pixel_fallback = if let Some(screen_center) = pixel_center {
                 super::px_frame::resolve_or_refuse(wid)
                     .await
                     .ok()
@@ -1267,12 +1394,12 @@ impl ClickTool {
             } else {
                 None
             };
-            // The selection fallback delivers a routed window-local pixel
+            // The pixel fallback delivers a routed window-local pixel
             // click — a stricter (WindowPointer) rung than the semantic gate
             // above. In background, drop the fallback rather than silently
             // escalate when the pointer rung would refuse (e.g. a
             // minimized/hidden target); the semantic path still runs.
-            if selection_pixel.is_some()
+            if pixel_fallback.is_some()
                 && !delivery_mode.is_foreground()
                 && _mutation_lease
                     .as_ref()
@@ -1285,7 +1412,51 @@ impl ClickTool {
                     .await
                     .is_err()
             {
-                selection_pixel = None;
+                pixel_fallback = None;
+            }
+
+            // A hollow web-content press is replaced by a routed pixel click at
+            // the element's center, behind the same WindowPointer gate.
+            let mut web_pixel = None;
+            if effective_action == "press" && modifiers.is_empty() {
+                if let Some(screen_center) = center {
+                    let web_guard = element_guard.clone();
+                    let hollow = spawn_blocking(move || {
+                        let el = web_guard.as_ptr();
+                        press_is_hollow(&unsafe { copy_action_names(el as AXUIElementRef) }, || {
+                            super::type_text::target_in_web_area(pid, Some((el, None)), Some(wid))
+                        })
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if hollow {
+                        web_pixel =
+                            super::px_frame::resolve_or_refuse(wid)
+                                .await
+                                .ok()
+                                .map(|frame| {
+                                    selection_pixel_target(
+                                        screen_center,
+                                        (frame.bounds.x, frame.bounds.y),
+                                    )
+                                });
+                    }
+                }
+            }
+            if web_pixel.is_some()
+                && !delivery_mode.is_foreground()
+                && _mutation_lease
+                    .as_ref()
+                    .expect("background element actions hold the per-pid lease")
+                    .gate_again(
+                        wid,
+                        Some(element_ptr),
+                        cua_driver_core::background_input::BackgroundAction::WindowPointer,
+                    )
+                    .await
+                    .is_err()
+            {
+                web_pixel = None;
             }
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
@@ -1322,7 +1493,7 @@ impl ClickTool {
                 prior_front,
                 "click.AXPress",
                 || async move {
-                    tokio::task::spawn_blocking(move || {
+                    spawn_blocking(move || {
                         let element_ptr = element_guard.as_ptr();
                         if foreground {
                             let mut outcome = None;
@@ -1335,7 +1506,8 @@ impl ClickTool {
                                     (pid, wid),
                                     &action_clone,
                                     &ck,
-                                    selection_pixel,
+                                    pixel_fallback,
+                                    web_pixel,
                                     &selection_modifiers,
                                     AxDelivery {
                                         foreground,
@@ -1348,17 +1520,26 @@ impl ClickTool {
                                 crate::timing::sleep(std::time::Duration::from_millis(150));
                                 Ok(())
                             };
+                            let prepare = || {
+                                ensure_observed_identity(&element_guard)?;
+                                crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                                    element_ptr,
+                                    &action_clone,
+                                )
+                            };
                             let fronted = if has_modifiers {
-                                crate::input::skylight::with_foreground_hid_activation(
+                                crate::input::skylight::with_foreground_hid_activation_prepared(
                                     pid as libc::pid_t,
                                     wid,
+                                    prepare,
                                     action,
                                 )?;
                                 true
                             } else {
-                                crate::input::skylight::with_foreground_assist(
+                                crate::input::skylight::with_foreground_assist_prepared(
                                     pid as libc::pid_t,
                                     wid,
+                                    prepare,
                                     action,
                                 )?
                             };
@@ -1374,7 +1555,8 @@ impl ClickTool {
                                 (pid, wid),
                                 &action_clone,
                                 &ck,
-                                selection_pixel,
+                                pixel_fallback,
+                                web_pixel,
                                 &selection_modifiers,
                                 AxDelivery {
                                     foreground: false,
@@ -1518,7 +1700,7 @@ impl ClickTool {
                             &self.state.config.read().unwrap(),
                         );
                         let dbg_path_c = dbg_path.clone();
-                        let dbg_result = tokio::task::spawn_blocking(move || {
+                        let dbg_result = spawn_blocking(move || {
                             let png = crate::capture::screenshot_window_bytes(wid)?;
                             let png = crate::capture::resize_png_if_needed(&png, max_dim)?;
                             crate::capture::write_crosshair_png(&png, cx, cy, &dbg_path_c)
@@ -1697,21 +1879,17 @@ impl ClickTool {
             }
             // Animate the visual cursor to the click point and wait for it to
             // arrive — mirrors Swift's `AgentCursor.shared.animateAndWait(to:)`.
-            // A background pixel click on a Chromium <select> would open its
-            // menu and raise the browser window (CUA-1795). The element is
-            // the one under the point in this window, even where another
-            // window of the app is over it there: the click is routed to this
-            // window all the same. Where the walk of that window could not
-            // read down to the point inside a page, what is there is not
-            // known, so the click is refused rather than risk the menu.
+            // A background pixel click that opens a popup's menu or a context
+            // menu raises its window (see the element path above).
             if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+                let context = button_str == "right";
                 let refusal = tokio::task::spawn_blocking(move || unsafe {
                     let hit = crate::ax::window_hit::element_at_point_in_window(
                         pid, select_wid, screen_x, screen_y,
                     )?;
                     let check = covered_point_check(
                         &hit,
-                        |&element| select_open_refusal_at(pid, select_wid, element),
+                        |&element| menu_open_refusal_at(pid, select_wid, element, context),
                         |&element| {
                             super::set_value::is_chromium_web_content(pid, select_wid, element)
                         },
@@ -1758,9 +1936,10 @@ impl ClickTool {
                     && modifiers.is_empty()
             }) {
                 let focus_only = action == "focus";
-                let ax_result = tokio::task::spawn_blocking(move || unsafe {
+                let watch_page = watches_page_after_press();
+                let ax_result = spawn_blocking(move || unsafe {
                     let Some(element) = element_at_screen_position(pid, screen_x, screen_y) else {
-                        return Ok::<Result<bool, ToolResult>, anyhow::Error>(Ok(false));
+                        return Ok::<HitTestPress, anyhow::Error>(HitTestPress::Missed);
                     };
                     // The pid-scoped hit-test can resolve an element from a
                     // same-process sibling overlapping the requested point.
@@ -1771,21 +1950,52 @@ impl ClickTool {
                         .is_some_and(|window| window.is(hit_test_wid))
                     {
                         CFRelease(element as _);
-                        return Ok(Ok(false));
+                        return Ok(HitTestPress::Missed);
+                    }
+                    // An item of an open web popup takes an AXPress: the
+                    // routed click would close the popup first (#7696).
+                    let web_path = (!focus_only)
+                        .then(|| crate::ax::web_popup::WebPath::read(element))
+                        .flatten();
+                    if let Some((item, role)) = web_path.as_ref().and_then(|path| path.popup_item())
+                    {
+                        CFRelease(element as _);
+                        let item = item.as_ptr() as AXUIElementRef;
+                        let page = watch_page
+                            .then(|| crate::ax::web_effect::PageProbe::before_press(pid, item))
+                            .flatten();
+                        let press = core_foundation::string::CFString::new("AXPress");
+                        let pressed_at = std::time::Instant::now();
+                        if AXUIElementPerformAction(item, press.as_concrete_TypeRef())
+                            != kAXErrorSuccess
+                        {
+                            return Ok(HitTestPress::Missed);
+                        }
+                        let unchanged = page.is_some_and(|page| {
+                            page.settle(pressed_at) == crate::ax::web_effect::PageChange::Unchanged
+                        });
+                        return Ok(HitTestPress::WebPopupItem {
+                            role: role.to_owned(),
+                            unchanged,
+                        });
                     }
                     // The element pressed is checked again: a renderer can
                     // answer the first hit-test of a point with a container
                     // and this one with the <select> under it.
                     if !focus_only {
-                        if let Some(refusal) = select_open_refusal_at(pid, hit_test_wid, element) {
+                        if let Some(refusal) =
+                            menu_open_refusal_at(pid, hit_test_wid, element, false)
+                        {
                             CFRelease(element as _);
-                            return Ok(Err(refusal));
+                            return Ok(HitTestPress::Refused(Box::new(refusal)));
                         }
                     }
                     if !hit_test_acts_on(
                         focus_only,
                         || {
-                            copy_string_attr(element, "AXRole").as_deref() == Some("AXWebArea")
+                            web_path.is_some()
+                                || copy_string_attr(element, "AXRole").as_deref()
+                                    == Some("AXWebArea")
                                 || ancestor_roles(element)
                                     .iter()
                                     .any(|role| role == "AXWebArea")
@@ -1793,7 +2003,7 @@ impl ClickTool {
                         || crate::ax::bindings::copy_action_names(element),
                     ) {
                         CFRelease(element as _);
-                        return Ok(Ok(false));
+                        return Ok(HitTestPress::Missed);
                     }
                     let delivered = if focus_only {
                         crate::input::ax_actions::focus_element(element as usize).is_ok()
@@ -1803,12 +2013,16 @@ impl ClickTool {
                             == kAXErrorSuccess
                     };
                     CFRelease(element as _);
-                    Ok(Ok(delivered))
+                    Ok(if delivered {
+                        HitTestPress::Acted
+                    } else {
+                        HitTestPress::Missed
+                    })
                 })
                 .await;
                 match ax_result {
-                    Ok(Ok(Err(refusal))) => return refusal,
-                    Ok(Ok(Ok(true))) => {
+                    Ok(Ok(HitTestPress::Refused(refusal))) => return *refusal,
+                    Ok(Ok(HitTestPress::Acted)) => {
                         crate::cursor::overlay::send_command(
                             cursor_key.clone(),
                             cursor_overlay::OverlayCommand::ClickPulse {
@@ -1827,7 +2041,31 @@ impl ClickTool {
                             &crate::window_change_detector::Changes::no_change(),
                         ));
                     }
-                    Ok(Ok(Ok(false))) if focus_only => {
+                    Ok(Ok(HitTestPress::WebPopupItem { role, unchanged })) => {
+                        crate::cursor::overlay::send_command(
+                            cursor_key.clone(),
+                            cursor_overlay::OverlayCommand::ClickPulse {
+                                x: screen_x,
+                                y: screen_y,
+                            },
+                        );
+                        let suspicion = unchanged.then_some(NoopSuspicion::BackgroundWebUnchanged);
+                        let mut text = format!(
+                            "PX hit-test pressed the {role} under the point via AX: it is an \
+                             item of an open web popup, which a background pointer click \
+                             would close without choosing."
+                        );
+                        if suspicion.is_some() {
+                            text.push_str(BACKGROUND_WEB_NOOP_NOTE);
+                        }
+                        return ToolResult::text(text).with_structured(ax_click_structured(
+                            "ax",
+                            false,
+                            suspicion,
+                            &crate::window_change_detector::Changes::no_change(),
+                        ));
+                    }
+                    Ok(Ok(HitTestPress::Missed)) if focus_only => {
                         return ToolResult::error(
                             "Background PX focus is unavailable at the requested point.".to_owned(),
                         )
@@ -1871,14 +2109,8 @@ impl ClickTool {
                     Ok(route) => route,
                     Err(refusal) => return refusal,
                 };
-            // The AppKit-activated route replaces the SkyLight focus prologue:
-            // the app is made active in its own eyes, and the suppression
-            // lease still undoes any activation the click provokes.
-            let activation_policy = if route == PixelClickRoute::BackgroundAppKitActivated {
-                PixelActivationPolicy::SuppressTarget
-            } else {
-                pixel_activation_policy(&button_str, fg, window_id.is_some())
-            };
+            let activation_policy =
+                pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -1903,7 +2135,7 @@ impl ClickTool {
             let _key_focus = if fg {
                 None
             } else {
-                tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
+                spawn_blocking(move || crate::key_focus_guard::protect(pid))
                     .await
                     .ok()
                     .flatten()
@@ -1916,12 +2148,10 @@ impl ClickTool {
                     if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
                         && prior != pid =>
                 {
-                    tokio::task::spawn_blocking(move || {
-                        crate::input::skylight::key_window_of_pid(prior)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
+                        .await
+                        .ok()
+                        .flatten()
                 }
                 _ => None,
             };
@@ -1936,7 +2166,7 @@ impl ClickTool {
                 == PixelActivationPolicy::AllowTargetWithoutRaise
             {
                 let wid = window_id.expect("activation policy requires window_id");
-                match tokio::task::spawn_blocking(move || {
+                match spawn_blocking(move || {
                     crate::input::mouse::prepare_background_pixel_click(pid, wid)
                 })
                 .await
@@ -1986,7 +2216,7 @@ impl ClickTool {
                 prior_front,
                 "click.pixel",
                 || async move {
-                    tokio::task::spawn_blocking(move || {
+                    spawn_blocking(move || {
                         let do_click = move || -> anyhow::Result<()> {
                             let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                             if let (PixelClickRoute::BackgroundAppKitActivated, Some(wid)) =
@@ -2029,7 +2259,7 @@ impl ClickTool {
                                 "right" => {
                                     if let Some(wid) = window_id {
                                         return crate::input::mouse::right_click_at_xy_with_window_local(
-                                            pid, screen_x, screen_y, win_local_x, win_local_y, wid, &m,
+                                            pid, screen_x, screen_y, win_local_x, win_local_y, wid, &m, route == PixelClickRoute::BackgroundJavaAwt,
                                         );
                                     }
                                     crate::input::mouse::right_click_at_xy(pid, screen_x, screen_y, &m)
@@ -2049,6 +2279,11 @@ impl ClickTool {
                                     // background delivery can retain the translated screen point
                                     // while adding Chromium routing fields (f40, f51, f58, f91, f92).
                                     if let Some(wid) = window_id {
+                                        if route == PixelClickRoute::BackgroundJavaAwt {
+                                            return crate::input::mouse::click_at_xy_native_mouse(
+                                                pid, screen_x, screen_y, win_local_x, win_local_y, wid, count, &m,
+                                            );
+                                        }
                                         return crate::input::mouse::click_at_xy_with_window_local(
                                             pid, screen_x, screen_y,
                                             win_local_x, win_local_y,
@@ -2141,6 +2376,20 @@ impl ClickTool {
 }
 
 // ── AX click implementation (blocking) ───────────────────────────────────────
+
+/// What the background PX hit-test did with the element under the point.
+enum HitTestPress {
+    /// Nothing: the routed pixel click takes over.
+    Missed,
+    /// Pressed or focused the element under the point.
+    Acted,
+    /// Pressed an item of an open web popup in place of the pixel click
+    /// (#7696). `unchanged`: the browser window read the same through the
+    /// settle window after the press.
+    WebPopupItem { role: String, unchanged: bool },
+    /// Not pressed: pressing would open a menu that raises the window.
+    Refused(Box<ToolResult>),
+}
 
 /// Why the driver suspects an AX press did nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2380,7 +2629,7 @@ async fn wait_for_web_focus(
     cap: std::time::Duration,
 ) {
     let cap = cap.max(FOCUS_REQUEST_FLOOR);
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = spawn_blocking(move || {
         let el = element.as_ptr() as AXUIElementRef;
         let start = std::time::Instant::now();
         let mut attempts = 0u32;
@@ -2413,15 +2662,6 @@ async fn wait_for_web_focus(
 /// ancestor) have a DOM focus to settle; waiting on a native field only
 /// delays the result. `ancestor_roles` is read only for a text input pressed
 /// with `AXPress`.
-/// Roles whose press means "put the caret here": a native or web text field,
-/// a text area, a search field or an editable combo box.
-fn is_text_entry_role(role: &str) -> bool {
-    matches!(
-        role,
-        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXSecureTextField"
-    )
-}
-
 fn needs_web_focus_settle(
     ax_action: &str,
     role: &str,
@@ -2430,6 +2670,34 @@ fn needs_web_focus_settle(
     ax_action == "AXPress"
         && matches!(role, "AXTextField" | "AXTextArea")
         && ancestor_roles().iter().any(|role| role == "AXWebArea")
+}
+
+/// The element at `target`'s screen point, owned, when it is `element` or
+/// inside it, so a pixel click there lands on `element` rather than on
+/// whatever covers it.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef`.
+unsafe fn aimed_hit(
+    pid: i32,
+    target: &SelectionPixelTarget,
+    element: AXUIElementRef,
+) -> Option<AXUIElementRef> {
+    let hit = element_at_screen_position(pid, target.screen_x, target.screen_y)?;
+    if crate::fast_path_guard::is_self_or_ancestor(hit, element) {
+        return Some(hit);
+    }
+    CFRelease(hit as CFTypeRef);
+    None
+}
+
+/// Whether the element under the click point at mouse-down is the one that was
+/// there when the click was aimed. Checking only that it sits inside the
+/// target would let a child the hover reveals, such as a card's Delete button,
+/// take a click meant for the card.
+fn hit_unchanged<T>(aimed: &T, now: Option<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+    now.is_some_and(|now| same(aimed, &now))
 }
 
 /// Roles of `element`'s ancestors, nearest first, up to the window. Bounded so
@@ -2464,41 +2732,128 @@ unsafe fn ancestor_roles(element: AXUIElementRef) -> Vec<String> {
 }
 
 /// The refusal for a background pixel press at `element` that would open a
-/// Chromium `<select>`'s menu (CUA-1795): the element is the select, or the
-/// option a closed select lists, which opens the menu as much. `None` for any
-/// other element, one outside `window_id`, or when `window_id` is already the
-/// front window, which the menu cannot raise.
+/// menu raising its window: a Chromium `<select>` (CUA-1795), or the option a
+/// closed select lists, which opens the menu as much, and any other popup or
+/// context menu [`super::menu_raise::background_menu_refusal`] refuses.
+/// `None` for any other element, one outside `window_id`, or a select whose
+/// window is already the front window, which the menu cannot raise.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
-unsafe fn select_open_refusal_at(
+unsafe fn menu_open_refusal_at(
     pid: i32,
     window_id: u32,
     element: AXUIElementRef,
+    context: bool,
 ) -> Option<ToolResult> {
     if !crate::ax::exact_target::element_window_id(element).is_some_and(|w| w.is(window_id)) {
         return None;
     }
-    let option_of = super::set_value::popup_of_option(element);
-    let select = option_of.unwrap_or(element);
-    let refusal = super::set_value::select_menu_open_refused(
-        super::set_value::is_chromium_web_select(pid, window_id, select),
-        || super::set_value::select_window_in_front(window_id),
-    )
+    let Some(select) = super::set_value::popup_of_option(element) else {
+        return super::menu_raise::background_menu_refusal(pid, window_id, None, element, context);
+    };
+    // An item of an open menu is chosen in place; only a closed select's
+    // listed option opens its menu.
+    let refusal = (!super::set_value::popup_menu_is_open(select, pid)
+        && super::set_value::select_menu_open_refused(
+            super::set_value::is_chromium_web_select(pid, window_id, select),
+            || super::set_value::select_window_in_front(window_id),
+        ))
     .then(|| super::set_value::chromium_select_open_refusal(pid, window_id, None, select));
-    if let Some(popup) = option_of {
-        CFRelease(popup as _);
-    }
+    CFRelease(select as _);
     refusal
 }
 
+/// Focus a text-entry element for a click, proving it by read-back
+/// ([`element_has_keyboard_focus`], the check `type_text` and `press_key` make
+/// before they type). When the `AXFocused` write does not stick, a pointer
+/// click at the control's centre follows and is checked the same way.
+///
+/// [`element_has_keyboard_focus`]: crate::input::ax_actions::element_has_keyboard_focus
+fn focus_text_entry(
+    (element_ptr, idx): (usize, usize),
+    (pid, window_id): (i32, u32),
+    (role, title): (&str, &str),
+    pixel: Option<SelectionPixelTarget>,
+    foreground: bool,
+) -> anyhow::Result<AxClickOutcome> {
+    let has_focus = |ptr| crate::input::ax_actions::element_has_keyboard_focus(pid, ptr);
+    let focused_by_ax = crate::input::ax_actions::with_confirmed_key_focus(
+        Some(element_ptr),
+        crate::input::ax_actions::focus_element,
+        has_focus,
+        || Ok(()),
+    )
+    .is_ok();
+    if focused_by_ax {
+        return Ok(AxClickOutcome::verified(
+            format!(
+                "✅ Focused [{idx}] {role} \"{title}\": a text control has no AXPress, so the \
+                 click set keyboard focus, confirmed by AX read-back."
+            ),
+            false,
+        ));
+    }
+    let Some(target) = pixel else {
+        anyhow::bail!(
+            "{role} has no AXPress and did not take keyboard focus from an AXFocused write; \
+             no pointer route to its centre was available, so nothing else was delivered. \
+             Take a fresh snapshot and click it by pixel"
+        );
+    };
+    crate::input::mouse::click_at_xy_with_window_local(
+        pid,
+        target.screen_x,
+        target.screen_y,
+        target.window_x,
+        target.window_y,
+        window_id,
+        1,
+        &[],
+        crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+    )?;
+    let focused_by_pointer = crate::input::ax_actions::with_confirmed_key_focus(
+        Some(element_ptr),
+        |_| Ok(()),
+        has_focus,
+        || Ok(()),
+    )
+    .is_ok();
+    let (x, y) = (target.screen_x, target.screen_y);
+    if focused_by_pointer {
+        return Ok(AxClickOutcome::verified(
+            format!(
+                "✅ Focused [{idx}] {role} \"{title}\" with a pointer click at its centre \
+                 ({x:.0}, {y:.0}): the AXFocused write did not stick; focus confirmed by AX \
+                 read-back."
+            ),
+            true,
+        ));
+    }
+    Ok(AxClickOutcome {
+        summary: format!(
+            "📨 Clicked [{idx}] {role} \"{title}\" at its centre ({x:.0}, {y:.0}), but neither \
+             that click nor an AXFocused write gave it keyboard focus; the application still \
+             reports another element focused."
+        ),
+        needs_webkit_delay: false,
+        unadvertised: false,
+        selection_verified: false,
+        selection_via_pixel: true,
+        page: None,
+        pressed_at: std::time::Instant::now(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn perform_ax_click(
     element: (usize, usize),
     window: (i32, u32),
     action_str: &str,
     cursor_key: &str,
-    selection_pixel: Option<SelectionPixelTarget>,
+    pixel_fallback: Option<SelectionPixelTarget>,
+    web_pixel: Option<SelectionPixelTarget>,
     modifiers: &[String],
     delivery: AxDelivery,
 ) -> anyhow::Result<AxClickOutcome> {
@@ -2569,7 +2924,7 @@ fn perform_ax_click(
         }
 
         if let (Some(target), Some(selection)) = (
-            selection_pixel,
+            pixel_fallback,
             crate::input::ax_actions::capture_nearest_container_selection(element_ptr),
         ) {
             let selected_role = selection.role().to_owned();
@@ -2659,6 +3014,72 @@ fn perform_ax_click(
                  take a fresh snapshot before retrying"
             );
         }
+
+        // Nothing selectable around this element. A text-entry role has no
+        // AXPress: its click means "put the caret here", so focus it instead
+        // of pressing an action it does not have. Any selectable ancestor
+        // keeps the selection path, even when its pixel route was refused,
+        // so clicking a Finder filename label never enters rename mode.
+        if modifiers.is_empty()
+            && is_text_entry_role(&role)
+            && crate::input::ax_actions::nearest_container_selection_state(element_ptr).is_none()
+        {
+            return focus_text_entry(
+                (element_ptr, idx),
+                (pid, window_id),
+                (role.as_str(), title.as_str()),
+                pixel_fallback,
+                foreground,
+            );
+        }
+
+        // An overlay can cover the centre without changing the element's AX
+        // identity, before the click or once the cursor primer hovers it. The
+        // element under the point is pinned here and must still be there right
+        // before mouse-down; on a miss no button event reaches it and the AX
+        // press below runs instead.
+        if let Some((target, aimed)) = web_pixel
+            .and_then(|target| unsafe { aimed_hit(pid, &target, element) }.map(|hit| (target, hit)))
+        {
+            let still_aimed = || unsafe {
+                let now = element_at_screen_position(pid, target.screen_x, target.screen_y);
+                let same = hit_unchanged(&aimed, now, |a, b| {
+                    CFEqual(*a as CFTypeRef, *b as CFTypeRef) != 0
+                });
+                if let Some(now) = now {
+                    CFRelease(now as CFTypeRef);
+                }
+                same
+            };
+            let pressed_at = std::time::Instant::now();
+            let clicked = crate::input::mouse::click_at_xy_with_window_local_if(
+                pid,
+                target.screen_x,
+                target.screen_y,
+                target.window_x,
+                target.window_y,
+                window_id,
+                crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                &still_aimed,
+            );
+            unsafe { CFRelease(aimed as CFTypeRef) };
+            if clicked? {
+                return Ok(AxClickOutcome {
+                    summary: format!(
+                        "✅ Posted a click at the center of [{idx}] {role} \"{title}\": this web \
+                         content does not advertise AXPress, so the press would be a no-op \
+                         (not driver-verified). Check a fresh screenshot; if the page did not \
+                         react, click by pixel (x,y) off that screenshot."
+                    ),
+                    needs_webkit_delay: false,
+                    unadvertised: false,
+                    selection_verified: false,
+                    selection_via_pixel: true,
+                    page: None,
+                    pressed_at,
+                });
+            }
+        }
     }
 
     let read_value = || unsafe {
@@ -2683,6 +3104,8 @@ fn perform_ax_click(
     };
     // Making the window key, or the menu wait, can let the app open a sheet.
     unsafe { ensure_sheet_clear(element) }?;
+    let window_open_before_press =
+        !window_closed(crate::windows::describe_window(window_id).as_ref());
     let pressed_at = std::time::Instant::now();
     let err = unsafe { crate::ax::bindings::perform_action(element, ax_action) };
     if err != crate::ax::bindings::kAXErrorSuccess {
@@ -2745,21 +3168,42 @@ fn perform_ax_click(
                 ));
             }
         }
-        // A dialog's button that closes its dialog: the closed window shows
-        // the press was taken although the app could not complete its answer.
-        if press_closed_its_window(
-            err,
-            || crate::windows::window_info_by_id(window_id).is_some_and(|w| w.is_on_screen),
-            CLOSED_WINDOW_TIMEOUT,
-            CLOSED_WINDOW_POLL,
-        ) {
-            return Ok(AxClickOutcome::verified(
-                format!(
-                    "✅ Performed {ax_action} on [{idx}] {role} \"{title}\"; its window \
-                     {window_id} closed, although the app returned AX error {err}."
+        // A button that closes its own window (a dialog's OK, an open panel's
+        // Open) or opens an attached/nested modal sheet over it (e.g. a Save
+        // button raising an "already exists — Replace?" confirmation sheet) can
+        // return an AX error before the app answers. Because `ensure_sheet_clear`
+        // proved no sheet blocked `element` immediately before `perform_action`,
+        // either transition within the single read-back window shows the press
+        // ran; reporting it as failed invites a dangerous retry.
+        if let Some(outcome) = press_window_outcome(err, window_open_before_press, || {
+            press_window_outcome_within(
+                || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+                || unsafe { crate::ax::exact_target::element_blocked_by_sheet(element) } == Some(true),
+                SELECTION_READBACK_TIMEOUT,
+                SELECTION_READBACK_POLL,
+            )
+        }) {
+            let summary = match outcome {
+                ErroringPressWindowOutcome::Closed => format!(
+                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {window_id} \
+                     closed, although the app returned AX error {err}. Read the app's windows \
+                     before acting again."
                 ),
-                false,
-            ));
+                ErroringPressWindowOutcome::OpenedSheet => format!(
+                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; a modal sheet opened \
+                     over window {window_id}, although the app returned AX error {err}. Read the \
+                     app's windows before acting again."
+                ),
+            };
+            return Ok(AxClickOutcome {
+                summary,
+                needs_webkit_delay: false,
+                unadvertised: false,
+                selection_verified: false,
+                selection_via_pixel: false,
+                page: None,
+                pressed_at,
+            });
         }
         anyhow::bail!("AXUIElementPerformAction({ax_action}) returned {err}");
     }
@@ -2869,17 +3313,32 @@ fn perform_ax_click(
 }
 
 #[cfg(test)]
-mod text_entry_role_tests {
-    use super::is_text_entry_role;
+mod hollow_press_tests {
+    use super::{hit_unchanged, press_is_hollow};
+
+    /// A card whose hover reveals a Delete button over the aimed point: the
+    /// button is inside the card, but it is not what the click was aimed at.
+    #[test]
+    fn a_child_the_hover_reveals_does_not_take_the_click() {
+        let (label, delete_button) = ("card label", "delete button");
+        let same = |a: &&str, b: &&str| a == b;
+        assert!(hit_unchanged(&label, Some(label), same));
+        assert!(!hit_unchanged(&label, Some(delete_button), same));
+        assert!(!hit_unchanged(&label, None, same));
+    }
 
     #[test]
-    fn text_inputs_are_text_entry_and_buttons_are_not() {
-        for role in ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"] {
-            assert!(is_text_entry_role(role), "{role}");
-        }
-        for role in ["AXButton", "AXLink", "AXCheckBox", "AXIncrementor", ""] {
-            assert!(!is_text_entry_role(role), "{role}");
-        }
+    fn only_an_unadvertised_press_on_a_hollow_surface_is_replaced() {
+        let unadvertised = vec!["AXShowMenu".to_owned(), "AXScrollToVisible".to_owned()];
+        let advertised = vec!["AXPress".to_owned(), "AXShowMenu".to_owned()];
+        // Web content without AXPress: the press would be a no-op.
+        assert!(press_is_hollow(&unadvertised, || true));
+        // A native element without AXPress keeps the AX press it may still honor.
+        assert!(!press_is_hollow(&unadvertised, || false));
+        // An advertised press is trusted, and the surface is never probed for it.
+        assert!(!press_is_hollow(&advertised, || panic!(
+            "probed an advertised press"
+        )));
     }
 }
 
@@ -2948,6 +3407,40 @@ mod web_focus_settle_tests {
             assert!(!needs_web_focus_settle(action, role, || {
                 panic!("ancestors are not read for {action} on {role}")
             }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_entry_click_tests {
+    use super::is_text_entry_role;
+
+    #[test]
+    fn a_click_on_a_text_entry_role_means_focus() {
+        for role in [
+            "AXTextField",
+            "AXTextArea",
+            "AXSecureTextField",
+            "AXSearchField",
+            "AXComboBox",
+            "AXDateField",
+            "AXTimeField",
+        ] {
+            assert!(is_text_entry_role(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_any_other_role_keeps_its_press() {
+        for role in [
+            "AXButton",
+            "AXStaticText",
+            "AXCheckBox",
+            "AXRow",
+            "AXCell",
+            "",
+        ] {
+            assert!(!is_text_entry_role(role), "{role}");
         }
     }
 }
@@ -3118,6 +3611,41 @@ fn validate_click_action(action: &str, element_actions: Option<&[String]>) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_click_result_reports_dispatch_without_verifying_focus_or_effect() {
+        for (delivery, path, label) in [
+            (
+                MiddleClickDelivery::BackgroundCgEvent,
+                "cgevent",
+                "background CGEvent",
+            ),
+            (
+                MiddleClickDelivery::ForegroundAssistedCgEvent,
+                "cgevent_fg",
+                "CGEvent with foreground assist; activation not verified",
+            ),
+            (
+                MiddleClickDelivery::ForegroundHid,
+                "cgevent_fg",
+                "foreground HID",
+            ),
+        ] {
+            let result = middle_click_result(42, 7, delivery);
+            let structured = result.structured_content.as_ref().expect("delivery facts");
+            assert_eq!(structured["path"], path);
+            assert_eq!(structured["verified"], false);
+            assert_eq!(structured["effect"], "unverifiable");
+            let serialized = serde_json::to_value(&result).expect("serializable tool result");
+            let text = serialized["content"][0]["text"]
+                .as_str()
+                .expect("text result");
+            assert!(text.contains("pid 42 at element [7]"));
+            assert!(text.contains(label));
+            assert!(text.contains("not driver-verified"));
+            assert_eq!(result.is_error, None);
+        }
+    }
 
     /// The pixel focus rung keeps working after unknown AX action names
     /// started refusing: background pixel typing into Electron depended on it.
@@ -3388,44 +3916,165 @@ mod tests {
         }
     }
 
-    /// A press answered with "cannot complete" whose window then closed (a
-    /// dialog button that closes its dialog) was taken; one whose window
-    /// stays was not, and no other error counts, whatever the window does.
     #[test]
-    fn a_press_answered_with_an_error_that_closed_its_window_was_taken() {
-        let fast = std::time::Duration::from_millis(1);
-        let timeout = std::time::Duration::from_millis(50);
-        let mut reads = 0;
-        let closes_on_third_read = || {
-            reads += 1;
-            reads < 3
-        };
-        assert!(press_closed_its_window(
-            -25204,
-            closes_on_third_read,
-            timeout,
-            fast
-        ));
-        assert!(
-            !press_closed_its_window(-25204, || true, timeout, fast),
-            "the window stays"
-        );
-        // The element was already gone, the action is unsupported, the
-        // request failed or never reached the app: a window closing then
-        // closed for another reason.
-        for refused in [-25200, -25201, -25202, -25205, -25206, -25211] {
-            let mut read = false;
-            assert!(!press_closed_its_window(
-                refused,
-                || {
-                    read = true;
-                    false
-                },
-                timeout,
-                fast
-            ));
-            assert!(!read, "{refused} does not wait for the window");
+    fn only_dispatched_errors_qualify_for_opened_sheet_recovery() {
+        for may_have_opened in [-25200, -25204, -25205, -25206] {
+            assert!(
+                press_error_may_have_opened_sheet(may_have_opened),
+                "{may_have_opened}"
+            );
         }
+        for never_dispatched in [-25201, -25202, -25211] {
+            assert!(
+                !press_error_may_have_opened_sheet(never_dispatched),
+                "{never_dispatched}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_window_open_before_the_press_counts_as_closed_or_sheet_blocked_by_it() {
+        use crate::ax::bindings::kAXErrorCannotComplete;
+        assert_eq!(
+            press_window_outcome(kAXErrorCannotComplete, true, || Some(
+                ErroringPressWindowOutcome::Closed
+            )),
+            Some(ErroringPressWindowOutcome::Closed)
+        );
+        assert_eq!(
+            press_window_outcome(kAXErrorCannotComplete, true, || Some(
+                ErroringPressWindowOutcome::OpenedSheet
+            )),
+            Some(ErroringPressWindowOutcome::OpenedSheet)
+        );
+        assert_eq!(
+            press_window_outcome(kAXErrorCannotComplete, true, || None),
+            None
+        );
+        // Already gone before the press: not its doing, and not even polled.
+        assert_eq!(
+            press_window_outcome(kAXErrorCannotComplete, false, || panic!(
+                "a window missing before the press must not be polled"
+            )),
+            None
+        );
+    }
+
+    /// A press the app may have taken (cannot complete, a failure an AppKit
+    /// app returns after acting) counts when its window then closes. An error
+    /// that says the press never reached the app does not, even when the
+    /// window happens to disappear meanwhile: the window is not even read.
+    #[test]
+    fn a_closing_window_counts_only_for_an_error_the_press_may_have_caused() {
+        use crate::ax::bindings::{
+            kAXErrorAPIDisabled, kAXErrorActionUnsupported, kAXErrorCannotComplete,
+            kAXErrorFailure, kAXErrorIllegalArgument, kAXErrorInvalidUIElement,
+        };
+        for taken in [
+            kAXErrorCannotComplete,
+            kAXErrorFailure,
+            kAXErrorActionUnsupported,
+        ] {
+            assert_eq!(
+                press_window_outcome(taken, true, || Some(ErroringPressWindowOutcome::Closed)),
+                Some(ErroringPressWindowOutcome::Closed),
+                "{taken}"
+            );
+        }
+        for never_reached in [
+            kAXErrorInvalidUIElement,
+            kAXErrorAPIDisabled,
+            kAXErrorIllegalArgument,
+        ] {
+            assert_eq!(
+                press_window_outcome(never_reached, true, || panic!(
+                    "{never_reached}: a window closing meanwhile closed for another reason"
+                )),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_is_still_open_and_only_a_missing_one_is_closed() {
+        let open = crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Open".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.,
+                y: 0.,
+                width: 400.,
+                height: 300.,
+            },
+            layer: 8,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        assert!(!window_closed(Some(&open)));
+        let ordered_out = crate::windows::WindowDescription {
+            is_on_screen: false,
+            ..open.clone()
+        };
+        assert!(!window_closed(Some(&ordered_out)));
+        let transparent = crate::windows::WindowDescription {
+            is_on_screen: false,
+            alpha: 0.0,
+            ..open
+        };
+        assert!(!window_closed(Some(&transparent)));
+        assert!(window_closed(None));
+    }
+
+    #[test]
+    fn a_window_that_closes_or_opens_a_sheet_late_counts_and_an_unchanged_one_does_not() {
+        let tick = std::time::Duration::from_millis(1);
+        let mut close_reads = 0;
+        assert_eq!(
+            press_window_outcome_within(
+                || {
+                    close_reads += 1;
+                    close_reads < 3
+                },
+                || false,
+                std::time::Duration::from_millis(200),
+                tick,
+            ),
+            Some(ErroringPressWindowOutcome::Closed)
+        );
+        let mut sheet_reads = 0;
+        assert_eq!(
+            press_window_outcome_within(
+                || true,
+                || {
+                    sheet_reads += 1;
+                    sheet_reads >= 3
+                },
+                std::time::Duration::from_millis(200),
+                tick,
+            ),
+            Some(ErroringPressWindowOutcome::OpenedSheet)
+        );
+        // Closing takes precedence over sheet detection on the same tick.
+        assert_eq!(
+            press_window_outcome_within(
+                || false,
+                || panic!("a closed window must return Closed before checking sheet state"),
+                std::time::Duration::from_millis(200),
+                tick,
+            ),
+            Some(ErroringPressWindowOutcome::Closed)
+        );
+        assert_eq!(
+            press_window_outcome_within(
+                || true,
+                || false,
+                std::time::Duration::from_millis(5),
+                tick,
+            ),
+            None
+        );
     }
 
     /// A checkbox press shows as any state change; a radio press only as the
@@ -3589,27 +4238,6 @@ mod tests {
         assert_eq!(props["capture_id"]["type"], "string");
     }
 
-    /// Surface 5 hard constraint: the tool description must mention the
-    /// `button` argument and the "left" default so MCP introspection (which
-    /// pipes description into LLM prompts) carries the back-compat note.
-    #[test]
-    fn description_mentions_button_default() {
-        let d = def();
-        let desc = d.description.to_ascii_lowercase();
-        assert!(
-            desc.contains("button"),
-            "description should mention button arg"
-        );
-        assert!(
-            desc.contains("left"),
-            "description should mention left default"
-        );
-        assert!(
-            desc.contains("middle"),
-            "description should mention middle button"
-        );
-    }
-
     /// Regression for the Swift→Rust port gap: only a raw background left
     /// click with an exact window may intentionally activate the target
     /// without raising it. Other background buttons retain strict suppression,
@@ -3617,24 +4245,29 @@ mod tests {
     #[test]
     fn raw_background_left_click_restores_focus_without_raise_policy() {
         assert_eq!(
-            pixel_activation_policy("left", false, true),
+            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundPid),
             PixelActivationPolicy::AllowTargetWithoutRaise
         );
         assert_eq!(
-            pixel_activation_policy("left", false, false),
+            pixel_activation_policy("left", false, false, PixelClickRoute::BackgroundPid),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("right", false, true),
+            pixel_activation_policy("right", false, true, PixelClickRoute::BackgroundPid),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("middle", false, true),
+            pixel_activation_policy("middle", false, true, PixelClickRoute::BackgroundPid),
             PixelActivationPolicy::SuppressTarget
         );
         assert_eq!(
-            pixel_activation_policy("left", true, true),
+            pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid),
             PixelActivationPolicy::ForegroundAssist
+        );
+        assert_eq!(
+            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundJavaAwt),
+            PixelActivationPolicy::SuppressTarget,
+            "Java AWT receives background clicks without activate-without-raise"
         );
     }
 

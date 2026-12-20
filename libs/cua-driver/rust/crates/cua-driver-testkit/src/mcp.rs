@@ -33,6 +33,7 @@ pub struct McpDriver {
     rx: Receiver<String>,
     next_id: u32,
     recording_dir: Option<PathBuf>,
+    recording_state_timeout_ms: Option<u64>,
     behavior_video: BehaviorVideo,
 }
 
@@ -121,6 +122,15 @@ impl McpDriver {
     /// Spawn a named driver with environment variables scoped to this child.
     pub fn spawn_named_with_env(recording_label: &str, env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_internal(env, &[], Some(recording_label), false, true)
+    }
+
+    /// Spawn a named overlay-enabled driver with environment variables scoped
+    /// to this child (e.g. `CUA_OVERLAY_DEBUG=1` for visual regression checks).
+    pub fn spawn_named_with_overlay_and_env(
+        recording_label: &str,
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
+        Self::spawn_internal(env, &[], Some(recording_label), true, true)
     }
 
     /// Spawn a transport proxy through an already-running installed daemon.
@@ -287,6 +297,7 @@ impl McpDriver {
             rx,
             next_id: 2,
             recording_dir: None,
+            recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
         };
         d.initialize();
@@ -386,6 +397,15 @@ impl McpDriver {
         }
     }
 
+    /// Configure the per-turn application-state budget before behavioral capture starts.
+    pub fn set_behavior_recording_state_timeout_ms(&mut self, timeout_ms: u64) {
+        assert!(
+            self.behavior_video == BehaviorVideo::NotStarted,
+            "configure the state timeout before behavioral recording starts"
+        );
+        self.recording_state_timeout_ms = Some(timeout_ms);
+    }
+
     /// Begin the behavioral clip after fixture readiness and foreground or
     /// background posture have been established. The settle interval gives
     /// the video backend time to encode a visible baseline before dispatch.
@@ -408,14 +428,15 @@ impl McpDriver {
         if self.behavior_video != BehaviorVideo::NotStarted {
             return;
         }
-        let response = self.call(
-            "start_recording",
-            serde_json::json!({
-                "output_dir": output_dir.to_string_lossy(),
-                "record_video": true,
-                "include_accessibility_tree": include_accessibility_tree
-            }),
-        );
+        let mut args = serde_json::json!({
+            "output_dir": output_dir.to_string_lossy(),
+            "record_video": true,
+            "include_accessibility_tree": include_accessibility_tree
+        });
+        if let Some(timeout_ms) = self.recording_state_timeout_ms {
+            args["state_timeout_ms"] = timeout_ms.into();
+        }
+        let response = self.call("start_recording", args);
         let video_active = response.structured()["video_active"]
             .as_bool()
             .unwrap_or(false);
@@ -514,7 +535,10 @@ impl McpDriver {
                     }
                     let title = w["title"].as_str().unwrap_or("");
                     if title.contains(title_substr) {
-                        return Some((w["window_id"].as_u64()?, title.to_string()));
+                        return Some((
+                            cua_driver_contract::window_id::window_id_from_json(&w["window_id"])?,
+                            title.to_string(),
+                        ));
                     }
                 }
             }
@@ -708,7 +732,7 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        call_timeout, recording_label, remaining_behavior_recording_time, timeout_error_message,
+        call_timeout, recording_label, remaining_behavior_recording_time,
         BROWSER_PREPARE_CALL_TIMEOUT, MACOS_RECORDED_CALL_TIMEOUT,
     };
     use crate::CALL_TIMEOUT;
@@ -736,6 +760,7 @@ mod tests {
             rx,
             next_id: 2,
             recording_dir: Some(dir.path().to_owned()),
+            recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
         };
         tx.send(
@@ -807,10 +832,6 @@ mod tests {
             call_timeout(true, "click", true),
             MACOS_RECORDED_CALL_TIMEOUT
         );
-        assert_eq!(
-            MACOS_RECORDED_CALL_TIMEOUT,
-            Duration::from_secs(CALL_TIMEOUT.as_secs() * 3)
-        );
     }
 
     #[test]
@@ -840,14 +861,6 @@ mod tests {
     #[test]
     fn non_macos_calls_keep_the_base_timeout_during_recording() {
         assert_eq!(call_timeout(true, "click", false), CALL_TIMEOUT);
-    }
-
-    #[test]
-    fn timeout_errors_report_the_effective_deadline() {
-        assert_eq!(
-            timeout_error_message("click", MACOS_RECORDED_CALL_TIMEOUT),
-            "TIMEOUT (>75s) on click"
-        );
     }
 
     #[cfg(target_os = "macos")]

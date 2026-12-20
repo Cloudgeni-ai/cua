@@ -53,7 +53,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use cua_driver_core::tool_activity::ActionPhase;
 
 use super::bindings::{
-    ax_get_window_id, copy_element_attr, kAXErrorSuccess, AXError, AXUIElementCreateApplication,
+    ax_get_window_id, copy_element_attr, kAXErrorSuccess, AXUIElementCreateApplication,
     AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
@@ -437,25 +437,11 @@ impl Drop for SettledRead {
 
 // ── Notification watching ───────────────────────────────────────────────────
 
-type AXObserverRef = *mut c_void;
-type ObserverCallback =
-    unsafe extern "C" fn(AXObserverRef, AXUIElementRef, CFStringRef, *mut c_void);
+// The observer functions are declared once, in `crate::events`, with the
+// signatures every caller in this crate shares.
+use crate::events::{AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource};
 
-#[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
-    fn AXObserverCreate(
-        pid: i32,
-        callback: ObserverCallback,
-        observer: *mut AXObserverRef,
-    ) -> AXError;
-    fn AXObserverAddNotification(
-        observer: AXObserverRef,
-        element: AXUIElementRef,
-        notification: CFStringRef,
-        refcon: *mut c_void,
-    ) -> AXError;
-    fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> *mut c_void;
-}
+type AXObserverRef = CFTypeRef;
 
 unsafe extern "C" fn on_change(
     _observer: AXObserverRef,
@@ -572,7 +558,7 @@ fn watcher(requests: mpsc::Receiver<i32>) {
 /// app cannot be observed (not trusted, gone, or it refuses every
 /// notification).
 unsafe fn observe(pid: i32) -> Option<Observer> {
-    let mut observer: AXObserverRef = std::ptr::null_mut();
+    let mut observer: AXObserverRef = std::ptr::null();
     if AXObserverCreate(pid, on_change, &mut observer) != kAXErrorSuccess || observer.is_null() {
         return None;
     }
@@ -598,7 +584,7 @@ unsafe fn observe(pid: i32) -> Option<Observer> {
         CFRelease(observer as CFTypeRef);
         return None;
     }
-    let source = CFRunLoopSource::wrap_under_get_rule(AXObserverGetRunLoopSource(observer) as _);
+    let source = CFRunLoopSource::wrap_under_get_rule(AXObserverGetRunLoopSource(observer));
     CFRunLoop::get_current().add_source(&source, kCFRunLoopDefaultMode);
     Some(Observer { observer, source })
 }
