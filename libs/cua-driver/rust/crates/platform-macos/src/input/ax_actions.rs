@@ -22,6 +22,32 @@ pub fn selection_read_back(role: &str) -> &'static str {
     }
 }
 
+/// Why the selection fallback runs, which decides what it may select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionIntent {
+    /// A plain click on an element that offers no `AXPress`, such as an item's
+    /// name: selecting the item is what the click means, so an item that
+    /// reports no selection of its own may be selected through its list.
+    ClickOnItem,
+    /// An advertised `AXPress` failed. Only an item that reports its own
+    /// selection (a row, cell, list item or icon) is selected; the press was
+    /// for the element itself, so selecting whatever list it sits in would
+    /// report a press that never happened as done.
+    AfterFailedPress,
+}
+
+impl SelectionIntent {
+    /// The intent of a fallback for a click whose element does or does not
+    /// advertise the press it was asked for.
+    pub fn for_press(press_advertised: bool) -> Self {
+        if press_advertised {
+            Self::AfterFailedPress
+        } else {
+            Self::ClickOnItem
+        }
+    }
+}
+
 /// The accessibility reads and writes the nearest-container selection walk
 /// needs, so the walk itself can be checked against a fake tree.
 trait SelectionTree {
@@ -49,8 +75,13 @@ trait SelectionTree {
 /// selected through the list's `AXSelectedChildren`, as a click on the item
 /// would. AppKit can answer that write with an error
 /// (`kAXErrorAttributeUnsupported`) although it applied it, so only the
-/// read-back decides.
-fn select_nearest<T: SelectionTree>(tree: &T, start: T::Node) -> Option<String> {
+/// read-back decides. Only a click on an item (`SelectionIntent::ClickOnItem`)
+/// selects through a list.
+fn select_nearest<T: SelectionTree>(
+    tree: &T,
+    start: T::Node,
+    intent: SelectionIntent,
+) -> Option<String> {
     let mut current = start;
     let mut child: Option<T::Node> = None;
     for _ in 0..MAX_SELECTION_ANCESTORS {
@@ -62,7 +93,7 @@ fn select_nearest<T: SelectionTree>(tree: &T, start: T::Node) -> Option<String> 
         {
             return Some(role);
         }
-        if role == "AXList" {
+        if role == "AXList" && intent == SelectionIntent::ClickOnItem {
             if let Some(item) = child.as_ref() {
                 if tree.selects_children(&current) {
                     tree.select_child(&current, item);
@@ -139,15 +170,16 @@ impl SelectionTree for LiveTree {
 /// become a claimed success.
 ///
 /// Column views expose no selectable row: the item's `AXGroup` is selected
-/// through its parent `AXList` (see `select_nearest`), confirmed the same way.
-pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
+/// through its parent `AXList` (see `select_nearest`), confirmed the same way,
+/// but only for a click on an item, never after a failed press.
+pub fn select_nearest_container(element_ptr: usize, intent: SelectionIntent) -> Option<String> {
     let start = element_ptr as AXUIElementRef;
     if start.is_null() {
         return None;
     }
     // The caller keeps its own reference; the walk holds one of its own.
     unsafe { CFRetain(start as CFTypeRef) };
-    select_nearest(&LiveTree, Retained(start))
+    select_nearest(&LiveTree, Retained(start), intent)
 }
 
 /// Read the selection state of the nearest collection-like element without
@@ -608,9 +640,51 @@ mod tests {
     fn a_column_view_item_is_selected_through_its_list() {
         let mut tree = FakeTree::default();
         let (list, group, name) = tree.column();
-        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXList"));
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::for_press(false)).as_deref(),
+            Some("AXList")
+        );
         assert_eq!(tree.selected_children.borrow()[list], vec![group]);
         assert_eq!(*tree.child_writes.borrow(), vec![(list, group)]);
+    }
+
+    #[test]
+    fn a_failed_press_never_selects_through_a_list() {
+        // A button in a column item whose advertised AXPress failed: the
+        // fallback after the failed press must not select the item through
+        // the column's list and report the press as done.
+        let mut tree = FakeTree::default();
+        let (list, group, name) = tree.column();
+        let button = tree.node("AXButton", Some(group));
+        assert_eq!(
+            SelectionIntent::for_press(true),
+            SelectionIntent::AfterFailedPress
+        );
+        assert_eq!(
+            select_nearest(&tree, button, SelectionIntent::for_press(true)),
+            None
+        );
+        // Nor a name whose advertised press failed.
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::for_press(true)),
+            None
+        );
+        assert!(tree.child_writes.borrow().is_empty());
+        assert!(tree.selected_children.borrow()[list].is_empty());
+        // A row that reports its selection is still selected after a failed
+        // press, as before.
+        let mut tree = FakeTree::default();
+        let list = tree.node("AXList", None);
+        tree.selects_children[list] = true;
+        let row = tree.node("AXRow", Some(list));
+        tree.selected.get_mut()[row] = Some(false);
+        let cell = tree.node("AXCell", Some(row));
+        let name = tree.node("AXTextField", Some(cell));
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::for_press(true)).as_deref(),
+            Some("AXRow")
+        );
+        assert!(tree.child_writes.borrow().is_empty());
     }
 
     #[test]
@@ -618,13 +692,19 @@ mod tests {
         let mut tree = FakeTree::default();
         let (list, _, name) = tree.column();
         tree.applies_child_writes[list] = false;
-        assert_eq!(select_nearest(&tree, name), None);
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::ClickOnItem),
+            None
+        );
         // A list that does not take its selection as AXSelectedChildren is
         // not written at all.
         let mut tree = FakeTree::default();
         let (list, _, name) = tree.column();
         tree.selects_children[list] = false;
-        assert_eq!(select_nearest(&tree, name), None);
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::ClickOnItem),
+            None
+        );
         assert!(tree.child_writes.borrow().is_empty());
     }
 
@@ -639,7 +719,10 @@ mod tests {
         tree.selected.get_mut()[row] = Some(false);
         let cell = tree.node("AXCell", Some(row));
         let name = tree.node("AXTextField", Some(cell));
-        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXRow"));
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::ClickOnItem).as_deref(),
+            Some("AXRow")
+        );
         assert_eq!(tree.selected.borrow()[row], Some(true));
         assert!(tree.child_writes.borrow().is_empty());
         // A row that ignores the write falls through to its list.
@@ -650,7 +733,10 @@ mod tests {
         tree.selected.get_mut()[row] = Some(false);
         tree.ignores_select[row] = true;
         let name = tree.node("AXTextField", Some(row));
-        assert_eq!(select_nearest(&tree, name).as_deref(), Some("AXList"));
+        assert_eq!(
+            select_nearest(&tree, name, SelectionIntent::ClickOnItem).as_deref(),
+            Some("AXList")
+        );
         assert_eq!(tree.selected_children.borrow()[list], vec![row]);
     }
 
@@ -663,7 +749,10 @@ mod tests {
         for _ in 0..MAX_SELECTION_ANCESTORS {
             node = tree.node("AXGroup", Some(node));
         }
-        assert_eq!(select_nearest(&tree, node), None);
+        assert_eq!(
+            select_nearest(&tree, node, SelectionIntent::ClickOnItem),
+            None
+        );
         assert!(tree.child_writes.borrow().is_empty());
     }
 }

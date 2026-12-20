@@ -2553,9 +2553,10 @@ fn perform_ax_click(
     // or forcing the caller onto a less stable pixel coordinate.
     if ax_action == "AXPress" && !advertised.iter().any(|action| action == ax_action) {
         if modifiers.is_empty() {
-            if let Some(selected_role) =
-                crate::input::ax_actions::select_nearest_container(element_ptr)
-            {
+            if let Some(selected_role) = crate::input::ax_actions::select_nearest_container(
+                element_ptr,
+                crate::input::ax_actions::SelectionIntent::for_press(false),
+            ) {
                 return Ok(AxClickOutcome::verified(
                     format!(
                         "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\"; \
@@ -2724,11 +2725,16 @@ fn perform_ax_click(
         }
         // Some collection rows claim a click-like action but Finder returns
         // kAXErrorCannotComplete. Use the same verified selection fallback
-        // before surfacing the dispatch error.
+        // before surfacing the dispatch error, limited to an item that reports
+        // its own selection: the press was for this element, so a list it sits
+        // in is not selected in its place.
         if ax_action == "AXPress" && modifiers.is_empty() {
-            if let Some(selected_role) =
-                crate::input::ax_actions::select_nearest_container(element_ptr)
-            {
+            if let Some(selected_role) = crate::input::ax_actions::select_nearest_container(
+                element_ptr,
+                crate::input::ax_actions::SelectionIntent::for_press(
+                    advertised.iter().any(|action| action == ax_action),
+                ),
+            ) {
                 return Ok(AxClickOutcome::verified(
                     format!(
                         "✅ Selected nearest {selected_role} for [{idx}] {role} \"{title}\" \
