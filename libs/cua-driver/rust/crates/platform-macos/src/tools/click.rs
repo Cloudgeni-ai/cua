@@ -2725,9 +2725,9 @@ fn perform_ax_click(
         }
         // Some collection rows claim a click-like action but Finder returns
         // kAXErrorCannotComplete. Use the same verified selection fallback
-        // before surfacing the dispatch error, limited to an item that reports
-        // its own selection: the press was for this element, so a list it sits
-        // in is not selected in its place.
+        // before surfacing the dispatch error, limited to a pressed element
+        // that is itself an item (a row, cell, list item or icon): the press
+        // was for this element, so nothing it sits in is selected in its place.
         if ax_action == "AXPress" && modifiers.is_empty() {
             if let Some(selected_role) = crate::input::ax_actions::select_nearest_container(
                 element_ptr,
