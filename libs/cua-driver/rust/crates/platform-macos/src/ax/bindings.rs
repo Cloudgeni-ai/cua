@@ -557,7 +557,21 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
 ///
 /// `element` must be valid, and the caller must release every returned element.
 pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
-    let attr = CFStr::new("AXChildren");
+    copy_element_array_attr(element, "AXChildren")
+}
+
+/// Copy an attribute whose value is an array of AX elements, such as
+/// `AXChildren` or `AXSelectedChildren`. Values that are not AX elements are
+/// skipped; any error yields an empty list.
+///
+/// # Safety
+///
+/// `element` must be valid, and the caller must release every returned element.
+pub unsafe fn copy_element_array_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Vec<AXUIElementRef> {
+    let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if err != kAXErrorSuccess || value.is_null() {
@@ -582,6 +596,24 @@ pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
             }
         })
         .collect()
+}
+
+/// Set an attribute whose value is an array of AX elements, such as a list's
+/// `AXSelectedChildren`.
+///
+/// # Safety
+///
+/// `element` and every entry of `values` must be valid, live `AXUIElementRef`s
+/// for the duration of the call.
+pub unsafe fn set_element_array_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+    values: &[AXUIElementRef],
+) -> AXError {
+    let attr = CFStr::new(attr_name);
+    let refs: Vec<CFTypeRef> = values.iter().map(|value| *value as CFTypeRef).collect();
+    let array = core_foundation::array::CFArray::<CFTypeRef>::from_copyable(&refs);
+    AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), array.as_CFTypeRef())
 }
 
 /// Copy an AX element-valued attribute. The returned element is retained and
